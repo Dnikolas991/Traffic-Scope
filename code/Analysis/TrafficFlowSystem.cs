@@ -4,17 +4,17 @@ using Unity.Entities;
 
 namespace Transit_Scope.code
 {
-    /// <summary>
-    /// Facade for the route statistics pipeline.
-    /// It stores the current snapshot and exposes edge weights for world-space rendering.
-    /// </summary>
+    // 交通流量统计门面：持有统计管线实例，对外暴露当前快照和道路边权重，供 Overlay 渲染使用
     [UpdateInGroup(typeof(SimulationSystemGroup))]
     public partial class TrafficFlowSystem : GameSystemBase
     {
+        // 统计管线实例，封装核心统计逻辑
         private RouteStatisticsPipeline m_Pipeline;
 
+        // 当前统计快照，包含目标集、匹配源、聚合桶等完整数据
         internal RouteStatisticsSnapshot CurrentSnapshot { get; private set; }
 
+        // 道路边 → 权重映射（经过该边的 path source 数量），供 OverlaySystem 绘制流量热力颜色
         internal Dictionary<Entity, int> CurrentRouteEdgeWeights { get; } = new();
 
         protected override void OnCreate()
@@ -26,21 +26,25 @@ namespace Transit_Scope.code
 
         protected override void OnUpdate()
         {
-            // Refreshing is driven by SelectionSystem.
+            // 刷新由 SelectionSystem 驱动，此处不自行触发
         }
 
+        // 刷新路线统计：对选中实体执行完整分析流程，重建边权重并更新快照
         internal RouteStatisticsSnapshot RefreshRouteStatistics(
             Entity selectedEntity,
             SelectionToolSystem.SelectionKind selectedKind,
             int? selectedIndex = null)
         {
+            // 无效实体直接清空统计
             if (selectedEntity == Entity.Null || !EntityManager.Exists(selectedEntity))
             {
                 ClearRouteStatistics();
                 return null;
             }
 
+            // 通过管线构建新快照
             CurrentSnapshot = m_Pipeline.Build(selectedEntity, selectedKind, selectedIndex);
+            // 根据快照中的匹配源重建道路边权重
             RebuildEdgeWeights(CurrentSnapshot);
 
             Logger.Info(
@@ -53,12 +57,14 @@ namespace Transit_Scope.code
             return CurrentSnapshot;
         }
 
+        // 清空路线统计数据和边权重
         internal void ClearRouteStatistics()
         {
             CurrentSnapshot = null;
             CurrentRouteEdgeWeights.Clear();
         }
 
+        // 根据快照中每个匹配源的剩余路径边，汇总计算每条道路边的累积权重
         private void RebuildEdgeWeights(RouteStatisticsSnapshot snapshot)
         {
             CurrentRouteEdgeWeights.Clear();
@@ -79,6 +85,7 @@ namespace Transit_Scope.code
                         continue;
                     }
 
+                    // 每条边按出现次数累加权重
                     if (CurrentRouteEdgeWeights.TryGetValue(edge, out int weight))
                     {
                         CurrentRouteEdgeWeights[edge] = weight + 1;

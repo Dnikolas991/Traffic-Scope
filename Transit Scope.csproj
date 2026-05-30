@@ -119,4 +119,11 @@
         <Exec Command="npm run build" WorkingDirectory="$(ProjectDir)/UI" />
     </Target>
 
+  <ItemGroup>
+    <Reference Update="Game" Private="false" />
+    <Reference Update="Game.*" Private="false" />
+    <Reference Update="Colossal.*" Private="false" />
+    <Reference Update="Unity.*" Private="false" />
+    <Reference Update="Cohtml.*" Private="false" />
+  </ItemGroup>
 </Project>

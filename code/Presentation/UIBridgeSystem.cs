@@ -4,23 +4,22 @@ using Unity.Entities;
 
 namespace Transit_Scope.code
 {
-    /// <summary>
-    /// 管理后端与前端之间的绑定桥接。
-    /// 
-    /// 当前承担的职责非常明确：
-    /// 1. 控制 Transit Scope 模式是否开启。
-    /// 2. 将最新统计面板数据推送给前端。
-    /// 3. 在选择取消时及时清空前端显示状态。
-    /// </summary>
+    // 前后端桥接系统：负责绑定管理、模式控制，以及统计面板数据的序列化推送
     public partial class UIBridgeSystem : UISystemBase
     {
+        // Coui 值绑定：控制 Transit Scope 模式激活状态
         private ValueBinding<bool> m_ActiveBinding;
+        // Coui 值绑定：告知前端是否有统计数据
         private ValueBinding<bool> m_HasStatsBinding;
+        // Coui 值绑定：推送统计面板 JSON
         private ValueBinding<string> m_StatsJsonBinding;
 
+        // 选择工具系统引用
         private SelectionToolSystem m_SelectionToolSystem;
 
+        // 选择模式是否激活
         public bool IsActive => m_ActiveBinding.value;
+        // 当前是否有统计数据在显示
         internal bool HasStats => m_HasStatsBinding?.value ?? false;
 
         protected override void OnCreate()
@@ -29,10 +28,12 @@ namespace Transit_Scope.code
 
             m_SelectionToolSystem = World.GetOrCreateSystemManaged<SelectionToolSystem>();
 
+            // 注册 Coui 值绑定
             AddBinding(m_ActiveBinding = new ValueBinding<bool>("transitScope", "isActive", false));
             AddBinding(m_HasStatsBinding = new ValueBinding<bool>("transitScope", "hasStats", false));
             AddBinding(m_StatsJsonBinding = new ValueBinding<string>("transitScope", "statsJson", string.Empty));
 
+            // 注册前端触发绑定：toggle 切换模式开关，confirm 确认当前悬停
             AddBinding(new TriggerBinding<bool>("transitScope", "toggle", OnToggleMode));
             AddBinding(new TriggerBinding("transitScope", "confirm", OnConfirmSelection));
 
@@ -46,11 +47,12 @@ namespace Transit_Scope.code
             SyncBindings();
         }
 
+        // 前端 toggle 回调：切换 Transit Scope 选择模式
         private void OnToggleMode(bool active)
         {
             if (m_ActiveBinding.value == active)
             {
-                return;
+                return;  // 状态未变则跳过
             }
 
             m_ActiveBinding.Update(active);
@@ -62,12 +64,13 @@ namespace Transit_Scope.code
             else
             {
                 m_SelectionToolSystem.DisableSelectionMode();
-                ClearStats();
+                ClearStats();  // 关闭模式时清空统计面板
             }
 
             SyncBindings();
         }
 
+        // 前端 confirm 回调：确认当前悬停目标为选中
         private void OnConfirmSelection()
         {
             if (!m_ActiveBinding.value)
@@ -79,9 +82,7 @@ namespace Transit_Scope.code
             SyncBindings();
         }
 
-        /// <summary>
-        /// 同步激活状态，并在没有选中对象时自动清空统计面板。
-        /// </summary>
+        // 同步绑定状态：保持 UI 绑定与选择工具的状态一致，无选中时自动清空面板
         private void SyncBindings()
         {
             if (m_SelectionToolSystem == null)
@@ -91,15 +92,14 @@ namespace Transit_Scope.code
 
             m_ActiveBinding.Update(m_SelectionToolSystem.IsSelecting);
 
+            // 选择工具已无选中实体但面板仍有数据时，自动清空
             if (m_SelectionToolSystem.SelectedEntity == Entity.Null && m_HasStatsBinding.value)
             {
                 ClearStats();
             }
         }
 
-        /// <summary>
-        /// 向前端推送新的统计卡片数据。
-        /// </summary>
+        // 向前端推送统计面板数据（JSON 序列化）
         internal void PresentStats(RouteStatisticsPanelPayload stats)
         {
             if (stats == null)
@@ -118,9 +118,7 @@ namespace Transit_Scope.code
                 $"buckets={stats.Buckets.Count} jsonLength={json.Length}");
         }
 
-        /// <summary>
-        /// 清空当前统计显示。
-        /// </summary>
+        // 清空当前统计显示（仅在有数据时执行，避免重复触发）
         internal void ClearStats()
         {
             if (!m_HasStatsBinding.value && string.IsNullOrEmpty(m_StatsJsonBinding.value))
