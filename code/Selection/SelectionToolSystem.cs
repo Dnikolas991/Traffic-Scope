@@ -66,6 +66,11 @@ namespace Transit_Scope.code
             SelectedEntity == HoveredEntity &&
             SelectedKind == HoveredKind;
 
+        public bool ShouldRenderHoverOverlay =>
+            IsSelecting &&
+            HoveredEntity != Entity.Null &&
+            !HasConfirmedHoveredTarget;
+
         public bool ShouldRenderRoadHoverOverlay =>
             IsSelecting &&
             HoveredEntity != Entity.Null &&
