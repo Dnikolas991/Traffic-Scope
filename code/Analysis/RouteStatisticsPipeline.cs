@@ -665,8 +665,8 @@ namespace Transit_Scope.code
 
             for (int i = startIndex; i < elements.Length; i++)
             {
-                // 将 PathElement 的 target 解析为稳定的道路边
-                Entity edge = EntityResolver.ResolveRoadEdge(m_EntityManager, elements[i].m_Target);
+                // 将 PathElement 的 target 解析为道路边；这是路径统计内部逻辑，不参与场景选择。
+                Entity edge = ResolvePathTargetEdge(elements[i].m_Target);
                 if (edge == Entity.Null || edge == lastEdge)
                 {
                     continue;  // 跳过无效边和连续重复边
@@ -708,12 +708,12 @@ namespace Transit_Scope.code
 
             if (m_EntityManager.HasComponent<HumanCurrentLane>(source))
             {
-                return EntityResolver.ResolveRoadEdge(m_EntityManager, m_EntityManager.GetComponentData<HumanCurrentLane>(source).m_Lane);
+                return ResolvePathTargetEdge(m_EntityManager.GetComponentData<HumanCurrentLane>(source).m_Lane);
             }
 
             if (m_EntityManager.HasComponent<CarCurrentLane>(source))
             {
-                return EntityResolver.ResolveRoadEdge(m_EntityManager, m_EntityManager.GetComponentData<CarCurrentLane>(source).m_Lane);
+                return ResolvePathTargetEdge(m_EntityManager.GetComponentData<CarCurrentLane>(source).m_Lane);
             }
 
             if (m_EntityManager.HasComponent<TrainCurrentLane>(source))
@@ -721,20 +721,106 @@ namespace Transit_Scope.code
                 TrainCurrentLane currentLane = m_EntityManager.GetComponentData<TrainCurrentLane>(source);
                 // 火车优先使用前车道，为空时回退到后车道
                 Entity lane = currentLane.m_Front.m_Lane != Entity.Null ? currentLane.m_Front.m_Lane : currentLane.m_Rear.m_Lane;
-                return EntityResolver.ResolveRoadEdge(m_EntityManager, lane);
+                return ResolvePathTargetEdge(lane);
             }
 
             if (m_EntityManager.HasComponent<WatercraftCurrentLane>(source))
             {
-                return EntityResolver.ResolveRoadEdge(m_EntityManager, m_EntityManager.GetComponentData<WatercraftCurrentLane>(source).m_Lane);
+                return ResolvePathTargetEdge(m_EntityManager.GetComponentData<WatercraftCurrentLane>(source).m_Lane);
             }
 
             if (m_EntityManager.HasComponent<AircraftCurrentLane>(source))
             {
-                return EntityResolver.ResolveRoadEdge(m_EntityManager, m_EntityManager.GetComponentData<AircraftCurrentLane>(source).m_Lane);
+                return ResolvePathTargetEdge(m_EntityManager.GetComponentData<AircraftCurrentLane>(source).m_Lane);
             }
 
             return Entity.Null;
+        }
+
+        // 路线统计用：从 PathElement target 或 CurrentLane 逐层回溯到道路边。
+        private Entity ResolvePathTargetEdge(Entity entity)
+        {
+            const int maxDepth = 16;
+            Entity current = entity;
+
+            for (int depth = 0; depth < maxDepth; depth++)
+            {
+                if (current == Entity.Null || !m_EntityManager.Exists(current))
+                {
+                    break;
+                }
+
+                if (IsRoadEdge(current))
+                {
+                    return current;
+                }
+
+                if (TryGetPathTargetParent(current, out Entity parent))
+                {
+                    current = parent;
+                    continue;
+                }
+
+                break;
+            }
+
+            return Entity.Null;
+        }
+
+        private bool TryGetPathTargetParent(Entity entity, out Entity parent)
+        {
+            parent = Entity.Null;
+
+            if (entity == Entity.Null || !m_EntityManager.Exists(entity))
+            {
+                return false;
+            }
+
+            if (m_EntityManager.HasComponent<Game.Tools.Temp>(entity))
+            {
+                Entity original = m_EntityManager.GetComponentData<Game.Tools.Temp>(entity).m_Original;
+                if (IsUsablePathParent(entity, original))
+                {
+                    parent = original;
+                    return true;
+                }
+            }
+
+            if (m_EntityManager.HasComponent<Game.Common.Owner>(entity))
+            {
+                Entity owner = m_EntityManager.GetComponentData<Game.Common.Owner>(entity).m_Owner;
+                if (IsUsablePathParent(entity, owner))
+                {
+                    parent = owner;
+                    return true;
+                }
+            }
+
+            if (m_EntityManager.HasComponent<Game.Common.Target>(entity))
+            {
+                Entity target = m_EntityManager.GetComponentData<Game.Common.Target>(entity).m_Target;
+                if (IsUsablePathParent(entity, target))
+                {
+                    parent = target;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private bool IsUsablePathParent(Entity entity, Entity parent)
+        {
+            return parent != Entity.Null &&
+                   parent != entity &&
+                   m_EntityManager.Exists(parent);
+        }
+
+        private bool IsRoadEdge(Entity entity)
+        {
+            return entity != Entity.Null &&
+                   m_EntityManager.Exists(entity) &&
+                   m_EntityManager.HasComponent<Game.Net.Edge>(entity);
         }
 
         // 计算路线归一化键值：基于目的地和剩余边的 Index/Version 做 FNV-1a 风格哈希

@@ -2,7 +2,7 @@ using UnityEngine;
 
 namespace Transit_Scope.code
 {
-    // Overlay 颜色和尺寸参数：集中管理所有覆盖层渲染相关的颜色和宽度常量
+    // Overlay 颜色和尺寸参数：集中管理覆盖层渲染相关的颜色和宽度常量
     internal static class OverlayColors
     {
         // 主体轮廓色（亮青蓝色，高不透明度）

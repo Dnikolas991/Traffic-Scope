@@ -94,6 +94,7 @@ desktop.ini
 .env.*
 *.secret
 *.local
+.claude/settings.local.json
 
 # =========================
 # BepInEx / mod runtime output
@@ -121,3 +122,4 @@ Library/
 bin/
 obj/
 *.pid
+.claude/settings.local.json

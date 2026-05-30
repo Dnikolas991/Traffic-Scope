@@ -10,7 +10,7 @@ using UnityEngine.InputSystem;
 
 namespace Transit_Scope.code
 {
-    // Transit Scope 自定义选择工具：管理选择模式，将射线命中解析为稳定的道路/建筑实体，维护悬停、确认与取消逻辑
+    // Transit Scope 选择工具：使用原版 ToolBaseSystem 射线结果，仅维护模组自己的确认与展示状态
     public partial class SelectionToolSystem : ToolBaseSystem
     {
         // 工具状态：默认态或选择态
@@ -36,21 +36,20 @@ namespace Transit_Scope.code
         private State m_State = State.Default;
         // 记录进入选择模式前是否已打开原版交通路线，用于退出时恢复
         private bool m_OpenedVanillaTrafficRoutes;
-        // 当前通过原版高亮组件标记的悬停实体列表
-        private readonly List<Entity> m_HighlightedHoverEntities = new();
+        private readonly List<Entity> m_HighlightedBuildingEntities = new();
 
-        // 当前悬停的稳定业务实体（道路边或建筑实体）
+        // 当前悬停的原版射线结果实体（道路边或建筑实体）
         public Entity HoveredEntity { get; private set; } = Entity.Null;
         // 当前悬停的类型（道路 / 建筑 / 无）
         public SelectionKind HoveredKind { get; private set; } = SelectionKind.None;
-        // 当前悬停的原始射线命中实体（未经过业务解析），供统计管线使用
+        // 当前悬停的原版射线结果实体，供统计管线使用
         public Entity HoveredSourceEntity { get; private set; } = Entity.Null;
 
-        // 当前确认选中的稳定业务实体
+        // 当前确认选中的原版射线结果实体
         public Entity SelectedEntity { get; private set; } = Entity.Null;
         // 当前确认选中的类型
         public SelectionKind SelectedKind { get; private set; } = SelectionKind.None;
-        // 当前确认选中的原始命中实体，供统计管线作为分析起点
+        // 当前确认选中的原版射线结果实体，供统计管线作为分析起点
         public Entity SelectedSourceEntity { get; private set; } = Entity.Null;
         // 原版工具系统中的当前选中索引
         public int SelectedIndex => m_GameToolSystem?.selectedIndex ?? -1;
@@ -67,11 +66,10 @@ namespace Transit_Scope.code
             SelectedEntity == HoveredEntity &&
             SelectedKind == HoveredKind;
 
-        // 是否需要渲染悬停覆盖层：选择模式 + 有效悬停 + 尚未锁定
-        public bool ShouldRenderHoverOverlay =>
+        public bool ShouldRenderRoadHoverOverlay =>
             IsSelecting &&
             HoveredEntity != Entity.Null &&
-            HoveredKind != SelectionKind.None &&
+            HoveredKind == SelectionKind.Road &&
             !HasConfirmedHoveredTarget;
 
         // 工具唯一标识符
@@ -105,7 +103,7 @@ namespace Transit_Scope.code
             base.OnStopRunning();
 
             m_State = State.Default;
-            ClearVanillaHoverHighlight();
+            ClearBuildingHighlight();
             RestoreVanillaTrafficRoutesVisibility();
             ResetState();
             UpdateNativeSelectionMarker();
@@ -132,7 +130,7 @@ namespace Transit_Scope.code
                 return;
             }
 
-            ClearVanillaHoverHighlight();
+            ClearBuildingHighlight();
             ResetState();
 
             // 如果当前活跃工具不是自己，则切换为自身
@@ -153,7 +151,6 @@ namespace Transit_Scope.code
                 return;
             }
 
-            ClearVanillaHoverHighlight();
             ResetState();
 
             // 如果当前活跃工具是自己，则归还给默认工具
@@ -214,21 +211,20 @@ namespace Transit_Scope.code
             HasNewSelection = false;
         }
 
-        // 初始化射线检测参数：配置碰撞层、类型掩码、网络层和射线标志
+        // 初始化射线检测参数：使用原版 ToolRaycastSystem，但声明本工具关心道路网络和静态物体
         public override void InitializeRaycast()
         {
             base.InitializeRaycast();
 
             // 检测地面、高架和地下层
             m_ToolRaycastSystem.collisionMask =
-                CollisionMask.OnGround | CollisionMask.Overground | CollisionMask.Underground;
+                CollisionMask.OnGround | CollisionMask.Overground;
 
-            // 只针对网络和静态物体
+            // 道路/轨道需要 Net，建筑等静态对象需要 StaticObjects
             m_ToolRaycastSystem.typeMask = TypeMask.Net | TypeMask.StaticObjects;
 
-            // 允许子元素、货物、乘客、编辑器容器穿透
+            // 不启用 SubElements，让原版 ToolRaycastSystem 返回已归一化的父对象。
             m_ToolRaycastSystem.raycastFlags =
-                RaycastFlags.SubElements |
                 RaycastFlags.Cargo |
                 RaycastFlags.Passenger |
                 RaycastFlags.EditorContainers;
@@ -263,7 +259,7 @@ namespace Transit_Scope.code
 
             HasNewSelection = false;
             UpdateHoveredTarget();
-            SyncVanillaHoverHighlight();
+            SyncBuildingHighlight();
 
             // 如果选中的实体已被删除，自动清除选中
             if (SelectedEntity != Entity.Null && !EntityManager.Exists(SelectedEntity))
@@ -333,11 +329,11 @@ namespace Transit_Scope.code
         private void ClearSelectionInternal()
         {
             ResetState();
-            SyncVanillaHoverHighlight();
+            ClearBuildingHighlight();
             UpdateNativeSelectionMarker();
         }
 
-        // 将射线命中结果解析为悬停状态：优先道路，其次建筑
+        // 使用原版 ToolBaseSystem.GetRaycastResult 的结果更新悬停状态。
         private void UpdateHoveredTarget()
         {
             HoveredEntity = Entity.Null;
@@ -349,92 +345,75 @@ namespace Transit_Scope.code
                 return;
             }
 
-            // 保存原始命中实体作为 source entity
-            HoveredSourceEntity = hitEntity;
-
-            // 先尝试解析为道路边
-            Entity roadEntity = EntityResolver.ResolveRoadEdge(EntityManager, hitEntity);
-            if (EntityResolver.IsRoad(EntityManager, roadEntity))
+            if (IsRoad(hitEntity))
             {
-                HoveredEntity = roadEntity;
+                HoveredEntity = hitEntity;
                 HoveredKind = SelectionKind.Road;
+                HoveredSourceEntity = hitEntity;
                 return;
             }
 
-            // 道路解析失败则尝试解析为建筑
-            Entity buildingEntity = EntityResolver.ResolveBuildingEntity(EntityManager, hitEntity);
-            if (EntityResolver.IsBuilding(EntityManager, buildingEntity))
+            if (IsBuilding(hitEntity))
             {
-                HoveredEntity = buildingEntity;
+                HoveredEntity = hitEntity;
                 HoveredKind = SelectionKind.Building;
+                HoveredSourceEntity = hitEntity;
             }
         }
 
-        // 同步原版高亮组件：为悬停实体添加 / 移除 Highlighted 组件，触发原版渲染高亮
-        private void SyncVanillaHoverHighlight()
+        // 验证实体是否属于指定选择类型
+        private bool IsValidSelection(Entity entity, SelectionKind kind)
         {
-            // 只有处于选择模式且有效悬停且未锁定时才高亮
+            return kind switch
+            {
+                SelectionKind.Road => IsRoad(entity),
+                SelectionKind.Building => IsBuilding(entity),
+                _ => false
+            };
+        }
+
+        private void SyncBuildingHighlight()
+        {
             Entity target =
                 IsSelecting &&
                 HoveredEntity != Entity.Null &&
-                HoveredKind != SelectionKind.None &&
+                HoveredKind == SelectionKind.Building &&
                 EntityManager.Exists(HoveredEntity) &&
                 !HasConfirmedHoveredTarget
                     ? HoveredEntity
                     : Entity.Null;
 
-            List<Entity> targetEntities = null;
-            if (target != Entity.Null)
-            {
-                // 建筑需要收集所有子实体、升级、附件来高亮多个部分
-                if (HoveredKind == SelectionKind.Building)
-                {
-                    targetEntities = EntityResolver.CollectBuildingHighlightEntities(EntityManager, target);
-                }
-                else if (HoveredKind == SelectionKind.Road)
-                {
-                    targetEntities = new List<Entity>(1) { target };
-                }
-            }
-
-            // 如果实体集合与上次相同则跳过，避免重复操作
-            if (HaveSameEntities(m_HighlightedHoverEntities, targetEntities))
+            if (m_HighlightedBuildingEntities.Count == 1 &&
+                m_HighlightedBuildingEntities[0] == target)
             {
                 return;
             }
 
-            ClearVanillaHoverHighlight();
+            ClearBuildingHighlight();
 
-            if (targetEntities == null)
+            if (target == Entity.Null)
             {
                 return;
             }
 
-            // 逐一添加 Highlighted 组件并标记更新
-            for (int i = 0; i < targetEntities.Count; i++)
+            if (!EntityManager.HasComponent<Highlighted>(target))
             {
-                Entity entity = targetEntities[i];
-                if (!EntityManager.HasComponent<Highlighted>(entity))
-                {
-                    EntityManager.AddComponent<Highlighted>(entity);
-                    MarkEntityUpdated(entity);
-                }
-
-                m_HighlightedHoverEntities.Add(entity);
+                EntityManager.AddComponent<Highlighted>(target);
+                MarkEntityUpdated(target);
+                m_HighlightedBuildingEntities.Add(target);
             }
         }
 
-        // 清除所有当前悬停实体的原版高亮组件
-        private void ClearVanillaHoverHighlight()
+        private void ClearBuildingHighlight()
         {
-            if (m_HighlightedHoverEntities.Count == 0)
+            if (m_HighlightedBuildingEntities.Count == 0)
             {
                 return;
             }
 
-            for (int i = 0; i < m_HighlightedHoverEntities.Count; i++)
+            for (int i = 0; i < m_HighlightedBuildingEntities.Count; i++)
             {
-                Entity entity = m_HighlightedHoverEntities[i];
+                Entity entity = m_HighlightedBuildingEntities[i];
                 if (EntityManager.Exists(entity) && EntityManager.HasComponent<Highlighted>(entity))
                 {
                     EntityManager.RemoveComponent<Highlighted>(entity);
@@ -442,10 +421,9 @@ namespace Transit_Scope.code
                 }
             }
 
-            m_HighlightedHoverEntities.Clear();
+            m_HighlightedBuildingEntities.Clear();
         }
 
-        // 为实体添加 Updated 标记，通知 ECS 该实体已变更，触发渲染刷新
         private void MarkEntityUpdated(Entity entity)
         {
             if (entity == Entity.Null || !EntityManager.Exists(entity))
@@ -459,39 +437,28 @@ namespace Transit_Scope.code
             }
         }
 
-        // 比较两个实体列表是否包含相同的实体（顺序敏感）
-        private static bool HaveSameEntities(List<Entity> left, List<Entity> right)
+        private bool IsRoad(Entity entity)
         {
-            if (right == null)
-            {
-                return left.Count == 0;
-            }
+            return entity != Entity.Null &&
+                   EntityManager.Exists(entity) &&
+                   EntityManager.HasComponent<Edge>(entity);
+        }
 
-            if (left.Count != right.Count)
+        private bool IsBuilding(Entity entity)
+        {
+            if (entity == Entity.Null || !EntityManager.Exists(entity))
             {
                 return false;
             }
 
-            for (int i = 0; i < left.Count; i++)
+            if (EntityManager.HasComponent<Edge>(entity))
             {
-                if (left[i] != right[i])
-                {
-                    return false;
-                }
+                return false;
             }
 
-            return true;
-        }
-
-        // 验证实体是否属于指定选择类型
-        private bool IsValidSelection(Entity entity, SelectionKind kind)
-        {
-            return kind switch
-            {
-                SelectionKind.Road => EntityResolver.IsRoad(EntityManager, entity),
-                SelectionKind.Building => EntityResolver.IsBuilding(EntityManager, entity),
-                _ => false
-            };
+            return EntityManager.HasComponent<PrefabRef>(entity) &&
+                   (EntityManager.HasComponent<Game.Buildings.Building>(entity) ||
+                    EntityManager.HasComponent<Game.Objects.Transform>(entity));
         }
 
         // 进入选择模式时确保原版交通路线可见（若之前未开启则记录状态以便退出时恢复）
