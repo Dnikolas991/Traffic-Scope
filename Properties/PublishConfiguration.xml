@@ -12,8 +12,7 @@
 		Transit Scope 是一个信息查看类模组，主要用于在游戏中快速选择并查看各类交通流量的占比信息，可以帮助玩家更好地规划交通
 		This mod is the spiritual successor to the original Traffic Volume.
 		本模组是一代 Traffic Volume 的继任者。
-		Please note: there is currently an issue where selecting large, multi-part building objects may display “No Traffic.” Please reselect the object and, whenever possible, try to select its base.
-		请注意：目前存在选中大型多子物体建筑显示“无流量”的情况，请重新选择，尽量选择物体的底座
+		
 		The mod currently provides:
 		这个模组目前提供：
 		Unified selection for roads, railways, metro lines, and buildings
@@ -63,7 +62,7 @@
 	<!--Link to the forum post where the mod can be discussed-->
 	<ForumLink Value="https://forum.paradoxplaza.com/forum/threads/transit-scope.1915800" />
 	<!--Version of the mod-->
-	<ModVersion Value="1.5" />
+	<ModVersion Value="1.6" />
 	<!--Recommended version of the base game to use the mod-->
 	<GameVersion Value="1.5.*" />
 	<!--Dependency for the mod, can be set multiple times-->
@@ -71,7 +70,7 @@
 	<!--Required DLC, can be set multiple times. Supported values are "Landmark Buildings", "San Fransisco Set", "Beach Properties", "Urban Promenades", "Modern Architecture"-->
 	<RequiredDLC Value="" />
 	<!--Change log for new version. Single line or multi line. Supports minimal markdown subset-->
-	<ChangeLog Value="V1.4 Vanilla-like building hover effects, bug fixes" />
+	<ChangeLog Value="V1.6 Improved selection functionality and highlighting implementation" />
 	<!--External link, can be set multiple times. supported types are "discord", "github", "youtube", "twitch", "x", "paypal", "patreon", "buymeacoffee", "kofi", "crowdin", "gitlab", "gofundme"-->
 	<ExternalLink Type="github" Url="https://github.com/Dnikolas991/Traffic-Scope" />
 	<!--Supported values Public, Private, Unlisted-->

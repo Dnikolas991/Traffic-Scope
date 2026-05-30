@@ -3,9 +3,9 @@ using Game.Net;
 using Game.Notifications;
 using Game.Prefabs;
 using Game.Tools;
-using System.Collections.Generic;
 using Unity.Entities;
 using Unity.Jobs;
+using Unity.Mathematics;
 using UnityEngine.InputSystem;
 
 namespace Transit_Scope.code
@@ -36,7 +36,20 @@ namespace Transit_Scope.code
         private State m_State = State.Default;
         // 记录进入选择模式前是否已打开原版交通路线，用于退出时恢复
         private bool m_OpenedVanillaTrafficRoutes;
-        private readonly List<Entity> m_HighlightedBuildingEntities = new();
+
+        // ───────────────────────────── 原版建筑高亮管线字段 ─────────────────────────────
+        // ToolOutputBarrier：ECS 命令缓冲区系统，用于安全地创建/销毁 Temp 实体。
+        // 通过它的 CreateCommandBuffer() 获取 ECB，在适当的同步点回放。
+        private ToolOutputBarrier m_ToolOutputBarrier;
+
+        // 用于查询由本工具创建的 CreationDefinition 临时实体，在切换悬停或退出时批量销毁。
+        // 只用 CreationDefinition 查询（不含 Updated），因为 GenerateObjectsSystem 处理完毕后
+        // 会移除 Updated 组件——如果查询包含 Updated，已处理的实体将无法被销毁，造成残留。
+        private EntityQuery m_BuildingDefinitionQuery;
+
+        // 上一帧悬停的建筑实体，用于变化检测，避免每帧重建 CreationDefinition。
+        private Entity m_LastHoveredBuilding = Entity.Null;
+        // ────────────────────────────────────────────────────────────────────────────────
 
         // 当前悬停的原版射线结果实体（道路边或建筑实体）
         public Entity HoveredEntity { get; private set; } = Entity.Null;
@@ -86,6 +99,14 @@ namespace Transit_Scope.code
 
             m_GameToolSystem = World.GetOrCreateSystemManaged<ToolSystem>();
             m_TrafficRoutesSystem = World.GetOrCreateSystemManaged<TrafficRoutesSystem>();
+            // 获取 ToolOutputBarrier，用于安全地创建和销毁 Temp 实体
+            m_ToolOutputBarrier = World.GetOrCreateSystemManaged<ToolOutputBarrier>();
+            // 构建用于查找本工具创建的临时定义实体的查询：
+            // 只用 CreationDefinition，不包含 Updated。
+            // ——因为 GenerateObjectsSystem 处理完毕后会移除 Updated，
+            //   如果查询要求 Updated，已处理的实体将无法被 DestroyBuildingDefinitions 清理。
+            m_BuildingDefinitionQuery = GetEntityQuery(
+                ComponentType.ReadOnly<CreationDefinition>());
             // 初始禁用，等待 UIBridgeSystem 发出开启指令
             Enabled = false;
         }
@@ -108,7 +129,8 @@ namespace Transit_Scope.code
             base.OnStopRunning();
 
             m_State = State.Default;
-            ClearBuildingHighlight();
+            // 销毁所有建筑悬停的临时定义实体
+            DestroyBuildingDefinitions();
             RestoreVanillaTrafficRoutesVisibility();
             ResetState();
             UpdateNativeSelectionMarker();
@@ -135,7 +157,7 @@ namespace Transit_Scope.code
                 return;
             }
 
-            ClearBuildingHighlight();
+            DestroyBuildingDefinitions();
             ResetState();
 
             // 如果当前活跃工具不是自己，则切换为自身
@@ -192,6 +214,10 @@ namespace Transit_Scope.code
             SelectedSourceEntity = HoveredSourceEntity;
             HasNewSelection = true;
 
+            // 确认选中后销毁悬停用的 Temp 定义实体，
+            // 选中态的视觉由原版 ToolSystem.selected 接管。
+            DestroyBuildingDefinitions();
+
             UpdateNativeSelectionMarker();
 
             if (SelectedKind == SelectionKind.Road)
@@ -216,7 +242,8 @@ namespace Transit_Scope.code
             HasNewSelection = false;
         }
 
-        // 初始化射线检测参数：使用原版 ToolRaycastSystem，但声明本工具关心道路网络和静态物体
+        // 初始化射线检测参数：使用原版 ToolRaycastSystem，同时支持道路网络和建筑/静态物体的检测。
+        // 建筑检测对齐原版 DefaultToolSystem 的射线配置，确保能正确命中 BuildingLot 等。
         public override void InitializeRaycast()
         {
             base.InitializeRaycast();
@@ -228,11 +255,18 @@ namespace Transit_Scope.code
             // 道路/轨道需要 Net，建筑等静态对象需要 StaticObjects
             m_ToolRaycastSystem.typeMask = TypeMask.Net | TypeMask.StaticObjects;
 
-            // 不启用 SubElements，让原版 ToolRaycastSystem 返回已归一化的父对象。
+            // 建筑相关射线标志：对齐原版 DefaultToolSystem 的配置
+            //   OutsideConnections - 检测外部连接
+            //   Decals             - 检测贴花
+            //   BuildingLots       - 检测建筑地块（确保点击建筑地块时能命中建筑）
+            // 保留道路相关的 Cargo / Passenger / EditorContainers 标志。
             m_ToolRaycastSystem.raycastFlags =
                 RaycastFlags.Cargo |
                 RaycastFlags.Passenger |
-                RaycastFlags.EditorContainers;
+                RaycastFlags.EditorContainers |
+                RaycastFlags.OutsideConnections |
+                RaycastFlags.Decals |
+                RaycastFlags.BuildingLots;
 
             // 覆盖所有交通网络层
             m_ToolRaycastSystem.netLayerMask =
@@ -264,7 +298,18 @@ namespace Transit_Scope.code
 
             HasNewSelection = false;
             UpdateHoveredTarget();
-            SyncBuildingHighlight();
+
+            // 使用原版 CreationDefinition 管线更新建筑悬停高亮
+            // （道路悬停仍由 OverlaySystem 负责，此处不改动）
+            //
+            // 注意：后续 UpdateBuildingHover 会直接操作 EntityManager（主线程），
+            // 因此需要先完成 inputDeps，确保没有未完成的 Job 在读取 ECS 数据。
+            inputDeps.Complete();
+            UpdateBuildingHover();
+
+            // 将当前 ECB 的依赖注册到 ToolOutputBarrier，
+            // 确保屏障回放时所有前置作业已完成。
+            m_ToolOutputBarrier.AddJobHandleForProducer(inputDeps);
 
             // 如果选中的实体已被删除，自动清除选中
             if (SelectedEntity != Entity.Null && !EntityManager.Exists(SelectedEntity))
@@ -330,11 +375,11 @@ namespace Transit_Scope.code
             HasNewSelection = false;
         }
 
-        // 内部清除选中：重置状态 + 清除高亮 + 更新标记
+        // 内部清除选中：重置状态 + 销毁建筑悬停定义 + 更新标记
         private void ClearSelectionInternal()
         {
             ResetState();
-            ClearBuildingHighlight();
+            DestroyBuildingDefinitions();
             UpdateNativeSelectionMarker();
         }
 
@@ -377,70 +422,169 @@ namespace Transit_Scope.code
             };
         }
 
-        private void SyncBuildingHighlight()
+        // ───────────────────────── 原版建筑高亮管线（CreationDefinition + Temp 实体） ─────────────────────────
+        //
+        // 核心原理：
+        //   不再使用自定义 Overlay 或 Highlighted 组件来绘制建筑高亮。
+        //   改为模仿原版 DefaultToolSystem 的做法：创建携带 CreationDefinition + ObjectDefinition 的临时实体，
+        //   标记 CreationFlags.Select，由下游 GenerateObjectsSystem → ApplyObjectsSystem →
+        //   BatchInstanceSystem 自动完成 mesh 级 Outline 描边渲染。
+        //
+        // 数据流：
+        //   SelectionToolSystem (本系统)
+        //     → 创建 Temp 实体 { CreationDefinition(m_Original=building, m_Flags=Select),
+        //                         ObjectDefinition(transform), Updated }
+        //     → GenerateObjectsSystem (查询: CreationDefinition + Updated + (ObjectDefinition|NetCourse))
+        //       将 CreationFlags.Select 转换为 TempFlags.Select，创建 Temp 对象
+        //     → ApplyObjectsSystem 应用 Temp 对象到场景
+        //     → BatchInstanceSystem 检测到 TempFlags.Select，设置 MeshLayer.Outline + SubMeshFlags.OutlineOnly
+        //     → 渲染管线自动以 Outline 模式绘制建筑的所有子网格（包括子物体、升级件等）
+        //
+        // 关键约束：
+        //   - ObjectDefinition 是必须的！GenerateObjectsSystem 的查询条件要求存在 ObjectDefinition
+        //     或 NetCourse 之一，缺少它会导致实体完全不被处理，高亮消失。
+        //   - Updated 用于让 GenerateObjectsSystem 初次发现实体；处理完毕后 Updated 会被移除。
+        //   - 因此销毁查询只用 CreationDefinition（不含 Updated），确保已处理/未处理的实体都能被清理。
+        //
+        // 建筑悬停主逻辑：
+        //   - 检测悬停建筑是否变化，变化时销毁旧定义、创建新定义
+        //   - 已确认选中时自动清除悬停定义（选中视觉由原版接管）
+        //   - 支持 ServiceUpgrade（建筑升级件）：自动向上查找父建筑并标记
+
+        private void UpdateBuildingHover()
         {
-            Entity target =
+            // 判断当前是否有有效的建筑悬停目标
+            bool hasBuildingTarget =
                 IsSelecting &&
                 HoveredEntity != Entity.Null &&
                 HoveredKind == SelectionKind.Building &&
                 EntityManager.Exists(HoveredEntity) &&
-                !HasConfirmedHoveredTarget
-                    ? HoveredEntity
-                    : Entity.Null;
+                !HasConfirmedHoveredTarget;
 
-            if (m_HighlightedBuildingEntities.Count == 1 &&
-                m_HighlightedBuildingEntities[0] == target)
+            Entity target = hasBuildingTarget ? HoveredEntity : Entity.Null;
+
+            // 变化检测：目标未变则跳过，避免每帧重建定义实体
+            if (target == m_LastHoveredBuilding)
             {
                 return;
             }
 
-            ClearBuildingHighlight();
+            // 目标已变化 → 先销毁旧的 Temp 定义实体
+            DestroyBuildingDefinitions();
 
+            // 无新目标 → 结束
             if (target == Entity.Null)
             {
                 return;
             }
 
-            if (!EntityManager.HasComponent<Highlighted>(target))
-            {
-                EntityManager.AddComponent<Highlighted>(target);
-                MarkEntityUpdated(target);
-                m_HighlightedBuildingEntities.Add(target);
-            }
+            // 为新目标创建 Temp 定义实体
+            CreateBuildingDefinition(target);
+            m_LastHoveredBuilding = target;
         }
 
-        private void ClearBuildingHighlight()
+        // 销毁所有由本工具创建的临时定义实体。
+        // 查询只用 CreationDefinition（不含 Updated），因为 GenerateObjectsSystem 处理完毕后
+        // 会移除 Updated，如果含 Updated 的查询会遗漏已处理的实体，导致残留。
+        // 注意：本工具是当前活跃工具，DefaultToolSystem 不会同时运行，
+        // 因此这些查询到的定义实体一定是我们创建的。
+        private void DestroyBuildingDefinitions()
         {
-            if (m_HighlightedBuildingEntities.Count == 0)
+            if (!m_BuildingDefinitionQuery.IsEmptyIgnoreFilter)
             {
-                return;
+                EntityManager.DestroyEntity(m_BuildingDefinitionQuery);
             }
 
-            for (int i = 0; i < m_HighlightedBuildingEntities.Count; i++)
-            {
-                Entity entity = m_HighlightedBuildingEntities[i];
-                if (EntityManager.Exists(entity) && EntityManager.HasComponent<Highlighted>(entity))
-                {
-                    EntityManager.RemoveComponent<Highlighted>(entity);
-                    MarkEntityUpdated(entity);
-                }
-            }
-
-            m_HighlightedBuildingEntities.Clear();
+            m_LastHoveredBuilding = Entity.Null;
         }
 
-        private void MarkEntityUpdated(Entity entity)
+        // 为目标建筑实体创建 Temp 定义实体，触发原版高亮管线。
+        //
+        // 除 CreationDefinition + Updated 外，还添加 ObjectDefinition：
+        //   GenerateObjectsSystem 的查询条件是「CreationDefinition + Updated + (ObjectDefinition 或 NetCourse)」，
+        //   没有 ObjectDefinition 实体会被直接跳过，高亮管线不会启动。
+        //
+        // ObjectDefinition 的数据来源：
+        //   - 从建筑的 Game.Objects.Transform 读取世界空间位置和旋转
+        //   - Scale 设为 (1,1,1)，LocalPosition/LocalRotation 为零/单位四元数
+        //   - ParentMesh/GroupIndex/PrefabSubIndex 设为 -1（表示没有父 Mesh / 不限定索引）
+        //   - Probability 设为 100（确保始终被选中）
+        //
+        // ServiceUpgrade（建筑升级件）特殊处理：
+        //   原版建筑升级件（如建筑侧翼、附加组件）通过 Owner 组件链接到父建筑。
+        //   如果射线命中的是升级件，需要向上查找到父建筑，并同时标记父建筑和当前实体，
+        //   确保整个建筑组合体都能被正确描边。
+        private void CreateBuildingDefinition(Entity buildingEntity)
         {
-            if (entity == Entity.Null || !EntityManager.Exists(entity))
+            // 从 ToolOutputBarrier 获取命令缓冲区，实体创建将在屏障回放点执行
+            EntityCommandBuffer ecb = m_ToolOutputBarrier.CreateCommandBuffer();
+
+            Entity actualEntity = buildingEntity;
+
+            // ── ServiceUpgrade 处理：命中升级件时向上查找到父建筑 ──
+            bool isServiceUpgrade = EntityManager.HasComponent<Game.Buildings.ServiceUpgrade>(buildingEntity)
+                                    && EntityManager.HasComponent<Owner>(buildingEntity);
+
+            if (isServiceUpgrade)
             {
-                return;
+                Owner owner = EntityManager.GetComponentData<Owner>(buildingEntity);
+                actualEntity = owner.m_Owner;
+
+                // 先为父建筑创建一条定义（含 Select + Parent + Duplicate 标志，以及 ObjectDefinition）
+                AddDefinitionEntity(ecb, actualEntity,
+                    CreationFlags.Select | CreationFlags.Parent | CreationFlags.Duplicate);
             }
 
-            if (!EntityManager.HasComponent<Updated>(entity))
-            {
-                EntityManager.AddComponent<Updated>(entity);
-            }
+            // ── 为实际目标实体创建定义 ──
+            AddDefinitionEntity(ecb, actualEntity, CreationFlags.Select);
         }
+
+        // 向 ECB 添加一条完整的定义实体：CreationDefinition + ObjectDefinition + Updated。
+        // targetEntity 是实际建筑实体（已解析 Owner 链之后的结果），用于读取 Transform。
+        private void AddDefinitionEntity(EntityCommandBuffer ecb, Entity targetEntity, CreationFlags flags)
+        {
+            Entity defEntity = ecb.CreateEntity();
+
+            // 核心：CreationDefinition，m_Original 指向原始建筑实体，m_Flags 决定下游行为
+            ecb.AddComponent(defEntity, new CreationDefinition
+            {
+                m_Original = targetEntity,
+                m_Flags = flags
+            });
+
+            // 必须：ObjectDefinition，满足 GenerateObjectsSystem 的查询条件
+            //   GenerateObjectsSystem 查询: CreationDefinition + Updated + Any(ObjectDefinition | NetCourse)
+            //   没有 ObjectDefinition 实体不会被扫描，Select 标记永远不会到达渲染管线。
+            ObjectDefinition objectDef = default;
+            if (EntityManager.HasComponent<Game.Objects.Transform>(targetEntity))
+            {
+                Game.Objects.Transform transform =
+                    EntityManager.GetComponentData<Game.Objects.Transform>(targetEntity);
+                objectDef.m_Position = transform.m_Position;
+                objectDef.m_Rotation = transform.m_Rotation;
+            }
+            // 如果实体有 Elevation 组件（地面高度），也读取出来
+            if (EntityManager.HasComponent<Game.Objects.Elevation>(targetEntity))
+            {
+                Game.Objects.Elevation elevation =
+                    EntityManager.GetComponentData<Game.Objects.Elevation>(targetEntity);
+                objectDef.m_Elevation = elevation.m_Elevation;
+            }
+            objectDef.m_Scale = new float3(1f, 1f, 1f);
+            objectDef.m_LocalPosition = float3.zero;
+            objectDef.m_LocalRotation = quaternion.identity;
+            objectDef.m_Intensity = 1f;
+            objectDef.m_ParentMesh = -1;
+            objectDef.m_GroupIndex = -1;
+            objectDef.m_Probability = 100;
+            objectDef.m_PrefabSubIndex = -1;
+            ecb.AddComponent(defEntity, objectDef);
+
+            // Updated：让 GenerateObjectsSystem 在下一帧发现并处理这个新实体
+            ecb.AddComponent<Updated>(defEntity);
+        }
+
+        // ──────────────────────────────────────────────────────────────────────────────────────────
 
         private bool IsRoad(Entity entity)
         {

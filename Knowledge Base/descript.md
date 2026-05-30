@@ -75,9 +75,12 @@ Transit Scope 是一个 `Cities: Skylines II` 模组。
     - `source entity`：供统计管线使用的分析起点
   - 支持两种选择类型：`Road`（道路/轨道，通过 `Edge` 组件识别）和 `Building`（建筑，通过 `Building` 或 `Transform` 组件识别）。
   - 进入选择模式时自动开启原版交通路线可见性，退出时按需恢复。
-  - 通过 `Highlighted` 组件管理建筑悬停高亮（`SyncBuildingHighlight` / `ClearBuildingHighlight`），道路悬停由 `OverlaySystem` 绘制贝塞尔曲线覆盖层。
+  - 悬停视觉委托：
+    - **道路悬停**：由 `OverlaySystem` 绘制贝塞尔曲线覆盖层。
+    - **建筑悬停**：模仿原版 `DefaultToolSystem.UpdateDefinitions` 管线，创建 `CreationDefinition + Updated + ObjectDefinition` 实体触发下游 `GenerateObjectsSystem` / `ApplyObjectsSystem`，由原版系统完整接管建筑悬停预览（含子物体、升级件等的完整覆盖）。变化检测通过 `m_LastHoveredBuilding` 避免每帧重建。
+  - 确认选中后立即调用 `DestroyBuildingDefinitions()` 清除所有悬停定义实体，由原版接管选中视觉。
   - 射线配置：检测地面/高架/地下层 (`CollisionMask`)，网络+静态物体 (`TypeMask`)，覆盖 6 层交通网络 (`netLayerMask`)。
-  - 公开属性：`HoveredEntity`、`HoveredKind`、`HoveredSourceEntity`、`SelectedEntity`、`SelectedKind`、`SelectedSourceEntity`、`HasNewSelection`、`IsSelecting`、`ShouldRenderRoadHoverOverlay`、`HasConfirmedHoveredTarget`。
+  - 公开属性：`HoveredEntity`、`HoveredKind`、`HoveredSourceEntity`、`SelectedEntity`、`SelectedKind`、`SelectedSourceEntity`、`HasNewSelection`、`IsSelecting`、`ShouldRenderHoverOverlay`、`ShouldRenderRoadHoverOverlay`、`HasConfirmedHoveredTarget`。
 
 - `SelectionSystem.cs`
   - 继承 `GameSystemBase`，监听当前选择。
@@ -117,10 +120,10 @@ Transit Scope 是一个 `Cities: Skylines II` 模组。
 ### Presentation
 
 - `OverlaySystem.cs`
-  - 负责场景中的 hover 高亮和统计路线覆盖层绘制。
+  - 仅负责绘制道路悬停高亮，不再参与路线统计覆盖层和建筑悬停。
   - 道路悬停：通过 `OverlayRenderSystem.Buffer` 绘制贝塞尔曲线填充+轮廓（颜色来自 `OverlayColors.MainFill` / `MainOutline`），根据 `EdgeGeometry` 计算道路视觉宽度。
-  - 路线统计覆盖层：根据 `TrafficFlowSystem.CurrentRouteEdgeWeights` 按经过次数调整线宽（`sqrt(weight) * 1.2`，上限 8），用 `OverlayColors.RouteFill` / `RouteOutline` 渲染。
-  - 选中态尽量交给原版表现（通过 `UpdateNativeSelectionMarker` 同步到 `ToolSystem.selected`）。
+  - 通过 `ShouldRenderHoverOverlay` 判断是否需要绘制，确认选中或已锁定时自动跳过。
+  - 建筑悬停由原版 `GenerateObjectsSystem` / `ApplyObjectsSystem` 接管，不走 Overlay。
 
 - `UIBridgeSystem.cs`
   - 继承 `UISystemBase`，负责前后端绑定。
