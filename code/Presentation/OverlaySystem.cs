@@ -1,6 +1,7 @@
 using Colossal.Mathematics;
 using Game;
 using Game.Net;
+using Game.Prefabs;
 using Game.Rendering;
 using Unity.Entities;
 using Unity.Jobs;
@@ -38,22 +39,18 @@ namespace Transit_Scope.code
         private void DrawHoveredOverlay(OverlayRenderSystem.Buffer overlayBuffer)
         {
             if (m_ToolSystem == null || !m_ToolSystem.ShouldRenderHoverOverlay)
-            {
                 return;
-            }
 
             Entity hoveredEntity = m_ToolSystem.HoveredEntity;
             SelectionToolSystem.SelectionKind hoveredKind = m_ToolSystem.HoveredKind;
 
             if (hoveredEntity == Entity.Null || !EntityManager.Exists(hoveredEntity))
-            {
                 return;
-            }
 
             if (hoveredKind == SelectionToolSystem.SelectionKind.Road)
-            {
                 DrawRoadHover(overlayBuffer, hoveredEntity);
-            }
+            else if (hoveredKind == SelectionToolSystem.SelectionKind.Building)
+                DrawBuildingHover(overlayBuffer, hoveredEntity);
         }
 
         // 绘制道路悬停高亮：填充色 + 描边，沿贝塞尔曲线绘制
@@ -84,6 +81,101 @@ namespace Transit_Scope.code
                 Color.clear,
                 OverlayColors.RoadOutlineWidth,
                 roadWidth + OverlayColors.RoadOutlinePadding);
+        }
+
+        // 绘制建筑悬停高亮：参考 MoveIt 的 CalculateBuildingRectangleLines，
+        // 在建筑底面绘制蓝色矩形线框（四条边），跟随 Transform 旋转。
+        private void DrawBuildingHover(OverlayRenderSystem.Buffer overlayBuffer, Entity buildingEntity)
+        {
+            if (!EntityManager.HasComponent<Game.Objects.Transform>(buildingEntity))
+                return;
+
+            Game.Objects.Transform transform = EntityManager.GetComponentData<Game.Objects.Transform>(buildingEntity);
+            float3 halfSize = GetBuildingHalfSize(buildingEntity);
+            float lineWidth = OverlayColors.BuildingOutlineWidth;
+
+            float3 position = transform.m_Position;
+            quaternion q = transform.m_Rotation;
+
+            // 四条边：左、右、后、前（参考 MoveIt DrawTools.CalculateBuildingRectangleLines）
+            float3 a, b;
+            Line3.Segment[] segments = new Line3.Segment[4];
+
+            // 左侧边：(-halfSize.x, halfSize.y, -halfSize.z) → (halfSize.x, halfSize.y, -halfSize.z)
+            // 需内缩 lineWidth/2，前后缩 lineWidth
+            a = new float3(halfSize.x, halfSize.y, -halfSize.z);
+            a.x -= lineWidth / 2f;
+            a.z += lineWidth;
+            a = RotateAroundPivot(position, q, a);
+            b = halfSize;
+            b.x -= lineWidth / 2f;
+            b.z -= lineWidth;
+            b = RotateAroundPivot(position, q, b);
+            segments[0] = new Line3.Segment(a, b);
+
+            // 右侧边
+            a = -halfSize;
+            a.x += lineWidth / 2f;
+            a.z += lineWidth;
+            a = RotateAroundPivot(position, q, a);
+            b = new float3(-halfSize.x, halfSize.y, halfSize.z);
+            b.x += lineWidth / 2f;
+            b.z -= lineWidth;
+            b = RotateAroundPivot(position, q, b);
+            segments[1] = new Line3.Segment(a, b);
+
+            // 后侧边
+            a = -halfSize;
+            a.z += lineWidth / 2f;
+            a = RotateAroundPivot(position, q, a);
+            b = new float3(halfSize.x, halfSize.y, -halfSize.z);
+            b.z += lineWidth / 2f;
+            b = RotateAroundPivot(position, q, b);
+            segments[2] = new Line3.Segment(a, b);
+
+            // 前侧边
+            a = new float3(-halfSize.x, halfSize.y, halfSize.z);
+            a.z -= lineWidth / 2f;
+            a = RotateAroundPivot(position, q, a);
+            b = halfSize;
+            b.z -= lineWidth / 2f;
+            b = RotateAroundPivot(position, q, b);
+            segments[3] = new Line3.Segment(a, b);
+
+            for (int i = 0; i < segments.Length; i++)
+            {
+                overlayBuffer.DrawLine(OverlayColors.MainOutline, OverlayColors.MainOutline,
+                    OverlayColors.BuildingOutlineWidth, OverlayRenderSystem.StyleFlags.Projected,
+                    segments[i], OverlayColors.BuildingOutlineWidth, default);
+            }
+        }
+
+        private static float3 RotateAroundPivot(float3 position, quaternion q, float3 offset)
+        {
+            return position + math.mul(q, offset);
+        }
+
+        // 获取建筑半尺寸：优先 BuildingExtensionData → BuildingData，乘以 4（lot 单位 → 米）
+        private float3 GetBuildingHalfSize(Entity entity)
+        {
+            if (EntityManager.HasComponent<PrefabRef>(entity))
+            {
+                Entity prefabEntity = EntityManager.GetComponentData<PrefabRef>(entity).m_Prefab;
+                if (prefabEntity != Entity.Null)
+                {
+                    if (EntityManager.HasComponent<BuildingExtensionData>(prefabEntity))
+                    {
+                        BuildingExtensionData data = EntityManager.GetComponentData<BuildingExtensionData>(prefabEntity);
+                        return new float3(data.m_LotSize.x * 4f, 0f, data.m_LotSize.y * 4f);
+                    }
+                    if (EntityManager.HasComponent<BuildingData>(prefabEntity))
+                    {
+                        BuildingData data = EntityManager.GetComponentData<BuildingData>(prefabEntity);
+                        return new float3(data.m_LotSize.x * 4f, 0f, data.m_LotSize.y * 4f);
+                    }
+                }
+            }
+            return new float3(8f, 0f, 8f); // 默认 16m×16m 建筑
         }
 
         // 获取道路视觉宽度：从 EdgeGeometry 计算起止宽度的平均值，最小 2 单位
