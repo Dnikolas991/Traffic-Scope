@@ -5,6 +5,21 @@ namespace Transit_Scope.code
     // Overlay 颜色和尺寸参数：集中管理覆盖层渲染相关的颜色和宽度常量
     internal static class OverlayColors
     {
+        // Indexed by RouteVisualizationKind. The panel receives these same colors in its payload.
+        private static readonly Color32[] RouteColors =
+        {
+            new(255, 152, 0, 255), new(33, 150, 243, 255), new(0, 188, 212, 255),
+            new(244, 67, 54, 255), new(63, 81, 181, 255), new(233, 30, 99, 255),
+            new(156, 39, 176, 255), new(76, 175, 80, 255), new(255, 241, 118, 255)
+        };
+
+        internal static Color RouteColor(RouteVisualizationKind kind) => RouteColors[(int)kind];
+        internal static string RouteHex(RouteVisualizationKind kind)
+        {
+            Color32 color = RouteColors[(int)kind];
+            return $"#{color.r:X2}{color.g:X2}{color.b:X2}";
+        }
+
         // 主体轮廓色（亮青蓝色，高不透明度）
         public static readonly Color MainOutline = new(0.00f, 0.75f, 1.00f, 0.95f);
         // 主体填充色（青蓝色，低不透明度）

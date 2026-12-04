@@ -7,7 +7,7 @@ namespace Transit_Scope.code
     public partial class SelectionSystem : GameSystemBase
     {
         // 统计刷新间隔（帧数），避免每帧重复计算
-        private const int RefreshIntervalFrames = 30;
+        private const double RefreshSeconds = 5;
 
         // 依赖的子系统引用
         private SelectionToolSystem m_ToolSystem;
@@ -18,7 +18,8 @@ namespace Transit_Scope.code
         private Entity m_LastAnalyzedEntity = Entity.Null;
         private SelectionToolSystem.SelectionKind m_LastAnalyzedKind = SelectionToolSystem.SelectionKind.None;
         // 距离下次刷新的剩余帧数
-        private int m_FramesUntilNextRefresh;
+        private double m_NextRefresh;
+        private int m_LastIndex = -1;
 
         protected override void OnCreate()
         {
@@ -37,12 +38,12 @@ namespace Transit_Scope.code
             Entity selectedEntity = m_ToolSystem.SelectedEntity;
             Entity sourceEntity = m_ToolSystem.SelectedSourceEntity != Entity.Null ? m_ToolSystem.SelectedSourceEntity : selectedEntity;
             SelectionToolSystem.SelectionKind selectedKind = m_ToolSystem.SelectedKind;
-            bool hasNewSelection = m_ToolSystem.HasNewSelection;
 
             // 无效选择：清除所有表现状态并返回
-            if (selectedEntity == Entity.Null ||
+            if (!m_ToolSystem.IsSelecting || selectedEntity == Entity.Null ||
                 selectedKind == SelectionToolSystem.SelectionKind.None ||
-                !EntityManager.Exists(selectedEntity))
+                !EntityManager.Exists(selectedEntity) || EntityManager.HasComponent<Game.Common.Deleted>(selectedEntity) ||
+                !EntityManager.Exists(sourceEntity) || EntityManager.HasComponent<Game.Common.Deleted>(sourceEntity))
             {
                 ClearPresentationState();
                 m_ToolSystem.ClearNewSelectionFlag();
@@ -50,41 +51,42 @@ namespace Transit_Scope.code
             }
 
             // 判断是否需要刷新：新选择或选择变更
-            bool selectionChanged =
-                hasNewSelection ||
-                sourceEntity != m_LastAnalyzedEntity ||
-                selectedKind != m_LastAnalyzedKind;
-
-            // 未变更且未到刷新间隔则递减计数器
-            if (!selectionChanged && m_FramesUntilNextRefresh > 0)
+            int index = m_ToolSystem.SelectedIndex;
+            bool changed = sourceEntity != m_LastAnalyzedEntity ||
+                selectedKind != m_LastAnalyzedKind || index != m_LastIndex;
+            if (changed)
             {
-                m_FramesUntilNextRefresh--;
-                m_ToolSystem.ClearNewSelectionFlag();
-                return;
+                m_FlowSystem.ClearRouteStatistics();
+                m_UISystem.ClearStats();
+                m_LastAnalyzedEntity = sourceEntity;
+                m_LastAnalyzedKind = selectedKind;
+                m_LastIndex = index;
             }
-
-            // 执行统计刷新
-            RouteStatisticsSnapshot snapshot = m_FlowSystem.RefreshRouteStatistics(sourceEntity, selectedKind, m_ToolSystem.SelectedIndex);
             m_ToolSystem.ClearNewSelectionFlag();
-
-            // 记录本次分析的状态，重置刷新间隔
-            m_LastAnalyzedEntity = sourceEntity;
-            m_LastAnalyzedKind = selectedKind;
-            m_FramesUntilNextRefresh = RefreshIntervalFrames;
-
-            Logger.Info(
-                $"[RouteStats] Selection refresh selected={selectedKind} display=#{selectedEntity.Index} source=#{sourceEntity.Index} " +
-                $"snapshot={(snapshot != null ? "ok" : "null")}");
-
-            // 统计快照为空时清除表现
-            if (snapshot == null)
+            double now = UnityEngine.Time.realtimeSinceStartupAsDouble;
+            if (!m_FlowSystem.IsScanning)
             {
-                ClearPresentationState();
+                if (!changed && now < m_NextRefresh) return;
+                m_FlowSystem.Begin(new RouteStatisticsSelectionContext
+                {
+                    SelectedEntity = sourceEntity, SelectedKind = selectedKind, SelectedIndex = index
+                });
+            }
+            bool firstResult = m_FlowSystem.CurrentSnapshot == null;
+            if (firstResult) Logger.Info($"[RouteStats] First selection scan {selectedKind}#{sourceEntity.Index} index={index}");
+            try
+            {
+                if (!m_FlowSystem.Advance(firstResult)) return;
+            }
+            catch (System.Exception error)
+            {
+                Logger.Error($"[RouteStats] Scan failed for {selectedKind}#{sourceEntity.Index}: {error}");
+                m_FlowSystem.CancelPendingScan();
+                m_NextRefresh = now + RefreshSeconds;
                 return;
             }
-
-            // 将快照转为前端 DTO 并推送
-            m_UISystem.PresentStats(RouteStatisticsPanelPayload.FromSnapshot(snapshot));
+            m_NextRefresh = now + RefreshSeconds;
+            m_UISystem.PresentStats(RouteStatisticsPanelPayload.FromSnapshot(m_FlowSystem.CurrentSnapshot));
         }
 
         // 清除所有表现层状态：重置分析标记、清除流量统计、清空 UI 面板
@@ -104,7 +106,7 @@ namespace Transit_Scope.code
 
             m_LastAnalyzedEntity = Entity.Null;
             m_LastAnalyzedKind = SelectionToolSystem.SelectionKind.None;
-            m_FramesUntilNextRefresh = 0;
+            m_NextRefresh = 0;
 
             m_FlowSystem.ClearRouteStatistics();
             m_UISystem.ClearStats();

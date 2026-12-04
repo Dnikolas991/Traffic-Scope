@@ -70,35 +70,9 @@ namespace Transit_Scope.code
     internal sealed class MatchedPathSourceRecord
     {
         public Entity SourceEntity { get; set; }         // 源实体
-        public Entity ControllerEntity { get; set; }     // 控制器实体
-        public Entity Destination { get; set; }          // 目的地
-        public Entity CurrentEdge { get; set; }          // 当前所在道路边
-        public PathMethod Methods { get; set; }          // 路径方式
         public RouteVisualizationKind VisualizationKind { get; set; }  // 分类结果
-        public List<Entity> RemainingEdges { get; } = new();  // 剩余路径边列表
-
-        // 归一化路线键值：基于目的地和剩余边的哈希，用于桶内合并相同路线
-        public ulong NormalizedRouteKey { get; set; }
     }
 
-    // 统计面板中的单行条目（序列化为 JSON 前端的 line item）
-    [DataContract]
-    internal sealed class RouteStatisticsLineItem
-    {
-        [DataMember(Name = "routeKey")]
-        public string RouteKey { get; set; }         // 路线键值（字符串形式）
-
-        [DataMember(Name = "sourceCount")]
-        public int SourceCount { get; set; }         // 该路线包含的源数量
-
-        [DataMember(Name = "sampleEdgeCount")]
-        public int SampleEdgeCount { get; set; }     // 样例边数量
-
-        [DataMember(Name = "sampleSource")]
-        public int SampleSourceIndex { get; set; }   // 样例源实体索引
-    }
-
-    // 统计面板中的一个分类桶（序列化为 JSON）
     [DataContract]
     internal sealed class RouteStatisticsBucket
     {
@@ -108,11 +82,9 @@ namespace Transit_Scope.code
         [DataMember(Name = "sourceCount")]
         public int SourceCount { get; set; }               // 该桶包含的总源数量
 
-        [DataMember(Name = "truncated")]
-        public bool TruncatedBySourceLimit { get; set; }   // 是否因上限截断（当前未使用）
+        [DataMember(Name = "color")]
+        public string Color { get; set; }
 
-        [DataMember(Name = "lines")]
-        public List<RouteStatisticsLineItem> Lines { get; } = new();  // 桶内路线明细列表
     }
 
     // 后端统计快照：保存一次统计分析的完整结果
@@ -120,6 +92,11 @@ namespace Transit_Scope.code
     {
         public RouteStatisticsSelectionContext Context { get; set; }       // 输入上下文
         public RouteStatisticsTargetSet TargetSet { get; set; }           // 展开后的目标集
+        public object GeometryRevision { get; set; }
+        public int ReusedGroups, RebuiltGroups, ReusedLanes, RebuiltLanes;
+        public List<RouteBand> OverlayBands { get; } = new();
+        public List<RouteTrack> Walkers { get; } = new();
+        public int MissingCurveTargets { get; set; }
         public List<MatchedPathSourceRecord> MatchedSources { get; } = new();  // 匹配的路径源记录
         public List<RouteStatisticsBucket> Buckets { get; } = new();      // 聚合后的统计桶
     }
@@ -128,16 +105,13 @@ namespace Transit_Scope.code
     [DataContract]
     internal sealed class RouteStatisticsPanelPayload
     {
-        [DataMember(Name = "selectedEntity")]
+        [IgnoreDataMember]
         public int SelectedEntityIndex { get; set; }     // 选中实体索引
-
-        [DataMember(Name = "selectedKind")]
+        [IgnoreDataMember]
         public string SelectedKind { get; set; }          // 选中类型
-
-        [DataMember(Name = "targetCount")]
+        [IgnoreDataMember]
         public int TargetCount { get; set; }              // 目标集大小
-
-        [DataMember(Name = "matchedSourceCount")]
+        [IgnoreDataMember]
         public int MatchedSourceCount { get; set; }       // 匹配源数量
 
         [DataMember(Name = "buckets")]

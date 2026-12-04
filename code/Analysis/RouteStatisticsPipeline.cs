@@ -35,8 +35,10 @@ namespace Transit_Scope.code
         private readonly EntityManager m_EntityManager;
         // 路径源查询：筛选所有包含 PathOwner 或 TrainCurrentLane 且未被删除的实体
         private readonly EntityQuery m_PathSourceQuery;
-        // 工作缓冲区：临时存放路径边
-        private readonly List<Entity> m_WorkingEdges = new();
+        private readonly RouteOverlayBuilder m_Overlay = new();
+        private readonly EntityQuery m_Config;
+        private readonly PrefabSystem m_Prefabs;
+        private readonly Game.Rendering.RenderingSystem m_Rendering;
         // 去重集：确保路径源不重复添加
         private readonly HashSet<Entity> m_SourceSet = new();
         // 控制器去重集：防止同一控制器被多次计入
@@ -45,7 +47,11 @@ namespace Transit_Scope.code
         // 构造函数：从系统获取 EntityManager 并创建路径源查询
         public RouteStatisticsPipeline(GameSystemBase system)
         {
+            m_System = system;
             m_EntityManager = system.EntityManager;
+            m_Config = m_EntityManager.CreateEntityQuery(ComponentType.ReadOnly<RouteConfigurationData>());
+            m_Prefabs = system.World.GetOrCreateSystemManaged<PrefabSystem>();
+            m_Rendering = system.World.GetOrCreateSystemManaged<Game.Rendering.RenderingSystem>();
             m_PathSourceQuery = m_EntityManager.CreateEntityQuery(new EntityQueryDesc
             {
                 All = new[]
@@ -62,47 +68,92 @@ namespace Transit_Scope.code
                     ComponentType.ReadOnly<Deleted>(),   // 排除已删除
                     ComponentType.ReadOnly<Game.Tools.Temp>()  // 排除临时构造实体
                 }
+            }, new EntityQueryDesc
+            {
+                All = new[] { ComponentType.ReadOnly<HumanCurrentLane>() },
+                None = new[] { ComponentType.ReadOnly<Deleted>(), ComponentType.ReadOnly<Game.Tools.Temp>(),
+                    ComponentType.ReadOnly<Game.Objects.Unspawned>() }
             });
         }
 
         // 主入口：对选中实体执行完整统计流程并返回快照
-        public RouteStatisticsSnapshot Build(Entity selectedEntity, SelectionToolSystem.SelectionKind selectedKind, int? selectedIndex = null)
+        private RouteStatisticsTargetSet m_Targets;
+        private RouteStatisticsSelectionContext m_Context;
+        private readonly RouteGeometryCache m_Geometry = new();
+        private readonly GameSystemBase m_System;
+        private readonly List<(Entity Owner, ComponentType Type, uint Version)> m_TargetDependencies = new();
+
+        private uint Version(Entity owner, ComponentType type)
         {
-            // 构建选择上下文
-            RouteStatisticsSelectionContext context = new()
-            {
-                SelectedEntity = selectedEntity,
-                SelectedKind = selectedKind,
-                SelectedIndex = selectedIndex
-            };
-
-            // 步骤 1: 构建目标集（选中实体 + 子对象展开）
-            RouteStatisticsTargetSet targetSet = BuildTargetSet(context);
-            // 步骤 2: 从所有路径源中筛选命中目标的源
-            List<Entity> matchedPathSources = CollectMatchedPathSources(targetSet);
-            // 步骤 3: 构建活跃源记录（包含追补的关联源）
-            List<MatchedPathSourceRecord> activeSources = BuildActiveSourceRecords(context, matchedPathSources);
-            // 步骤 4: 按 9 类可视化类型聚合
-            List<RouteStatisticsBucket> buckets = Aggregate(activeSources);
-
-            // 组装快照
-            RouteStatisticsSnapshot snapshot = new()
-            {
-                Context = context,
-                TargetSet = targetSet
-            };
-
-            snapshot.MatchedSources.AddRange(activeSources);
-            snapshot.Buckets.AddRange(buckets);
-
-            Logger.Info(
-                $"[RouteStats] Pipeline selected={selectedKind}#{selectedEntity.Index} " +
-                $"targetCount={targetSet.Count} matchedSources={activeSources.Count} buckets={buckets.Count}");
-
-            return snapshot;
+            if (!m_EntityManager.Exists(owner) || !m_EntityManager.HasComponent(owner, type)) return 0;
+            var handle = m_System.GetDynamicComponentTypeHandle(type);
+            return m_EntityManager.GetChunk(owner).GetChangeVersion(ref handle);
         }
 
-        // 构建目标集：从选中实体出发，递归展开子实体、子网络、子区域、子对象
+        private void Watch(Entity owner, ComponentType type) =>
+            m_TargetDependencies.Add((owner, type, Version(owner, type)));
+
+        private bool TargetsChanged()
+        {
+            foreach (var dependency in m_TargetDependencies)
+                if (Version(dependency.Owner, dependency.Type) != dependency.Version) return true;
+            return false;
+        }
+
+        public void Reset()
+        {
+            m_Context = null;
+            m_Targets = null;
+            m_TargetDependencies.Clear();
+            m_Geometry.Clear();
+            m_Overlay.ResetLaneCache();
+            m_Overlay.Clear();
+        }
+
+        public IEnumerable<int> Scan(RouteStatisticsSelectionContext context, RouteStatisticsSnapshot result)
+        {
+            if (m_Context == null || m_Context.SelectedEntity != context.SelectedEntity ||
+                m_Context.SelectedIndex != context.SelectedIndex || m_Context.SelectedKind != context.SelectedKind)
+                Reset();
+            m_Context = context;
+            if (m_Targets == null || TargetsChanged())
+            {
+                m_TargetDependencies.Clear();
+                m_Targets = BuildTargetSet(context);
+            }
+            result.TargetSet = m_Targets;
+            var matches = new List<Entity>();
+            m_ControllerDedupe.Clear();
+            Entity[] candidates;
+            using (var entities = m_PathSourceQuery.ToEntityArray(Allocator.Temp))
+                candidates = entities.ToArray();
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                MatchCandidate(candidates[i], m_Targets, matches);
+                if ((i & 15) == 15) yield return 0;
+            }
+            yield return 1;
+            var sources = BuildActiveSourceRecords(context, matches);
+            bool draw = !m_Config.IsEmptyIgnoreFilter;
+            if (draw) m_Overlay.SetWidths(m_Config.GetSingleton<RouteConfigurationData>(), m_Prefabs);
+            var tracks = new Dictionary<Entity, RouteTrack>();
+            foreach (var record in sources)
+            {
+                if (m_EntityManager.Exists(record.SourceEntity) && !m_EntityManager.HasComponent<Deleted>(record.SourceEntity))
+                {
+                    record.VisualizationKind = ClassifyVisualizationKind(record.SourceEntity);
+                    result.MatchedSources.Add(record);
+                    var track = draw ? CollectOverlayPath(record) : null;
+                    if (track != null) tracks.Add(record.SourceEntity, track);
+                }
+                yield return 1;
+            }
+            result.Buckets.AddRange(Aggregate(result.MatchedSources));
+            if (!draw) yield break;
+            foreach (var stage in m_Geometry.Build(m_EntityManager, m_Overlay, tracks, result))
+                yield return stage;
+        }
+
         private RouteStatisticsTargetSet BuildTargetSet(RouteStatisticsSelectionContext context)
         {
             RouteStatisticsTargetSet set = new();
@@ -113,6 +164,13 @@ namespace Transit_Scope.code
             }
 
             // 加入选中实体本身及其子结构
+            Watch(selectedEntity, ComponentType.ReadOnly<Attached>());
+            Watch(selectedEntity, ComponentType.ReadOnly<Owner>());
+            Watch(selectedEntity, ComponentType.ReadOnly<Game.Objects.OutsideConnection>());
+            Watch(selectedEntity, ComponentType.ReadOnly<SpawnLocationElement>());
+            Watch(selectedEntity, ComponentType.ReadOnly<Renter>());
+            Watch(selectedEntity, ComponentType.ReadOnly<AggregateElement>());
+            Watch(selectedEntity, ComponentType.ReadOnly<ConnectedRoute>());
             set.Add(selectedEntity);
             AddSubLanes(selectedEntity, set);
             AddSubNets(selectedEntity, set);
@@ -136,7 +194,7 @@ namespace Transit_Scope.code
             // 展开 SpawnLocation 生成点
             if (m_EntityManager.HasBuffer<SpawnLocationElement>(selectedEntity))
             {
-                DynamicBuffer<SpawnLocationElement> spawnLocations = m_EntityManager.GetBuffer<SpawnLocationElement>(selectedEntity);
+                DynamicBuffer<SpawnLocationElement> spawnLocations = m_EntityManager.GetBuffer<SpawnLocationElement>(selectedEntity, true);
                 for (int i = 0; i < spawnLocations.Length; i++)
                 {
                     set.Add(spawnLocations[i].m_SpawnLocation);
@@ -146,7 +204,7 @@ namespace Transit_Scope.code
             // 展开租户 Renter
             if (m_EntityManager.HasBuffer<Renter>(selectedEntity))
             {
-                DynamicBuffer<Renter> renters = m_EntityManager.GetBuffer<Renter>(selectedEntity);
+                DynamicBuffer<Renter> renters = m_EntityManager.GetBuffer<Renter>(selectedEntity, true);
                 for (int i = 0; i < renters.Length; i++)
                 {
                     set.Add(renters[i].m_Renter);
@@ -156,7 +214,7 @@ namespace Transit_Scope.code
             // 展开 Aggregate 聚合元素：如果指定了索引则只取该索引对应的子车道，否则全部展开
             if (m_EntityManager.HasBuffer<AggregateElement>(selectedEntity))
             {
-                DynamicBuffer<AggregateElement> aggregateElements = m_EntityManager.GetBuffer<AggregateElement>(selectedEntity);
+                DynamicBuffer<AggregateElement> aggregateElements = m_EntityManager.GetBuffer<AggregateElement>(selectedEntity, true);
                 if (context.SelectedIndex.HasValue &&
                     context.SelectedIndex.Value >= 0 &&
                     context.SelectedIndex.Value < aggregateElements.Length)
@@ -175,7 +233,7 @@ namespace Transit_Scope.code
             // 展开 ConnectedRoute 连接路线
             if (m_EntityManager.HasBuffer<ConnectedRoute>(selectedEntity))
             {
-                DynamicBuffer<ConnectedRoute> connectedRoutes = m_EntityManager.GetBuffer<ConnectedRoute>(selectedEntity);
+                DynamicBuffer<ConnectedRoute> connectedRoutes = m_EntityManager.GetBuffer<ConnectedRoute>(selectedEntity, true);
                 for (int i = 0; i < connectedRoutes.Length; i++)
                 {
                     set.Add(connectedRoutes[i].m_Waypoint);
@@ -193,54 +251,20 @@ namespace Transit_Scope.code
         }
 
         // 收集所有匹配目标集的路径源实体（按控制器去重）
-        private List<Entity> CollectMatchedPathSources(RouteStatisticsTargetSet targetSet)
+        private void MatchCandidate(Entity source, RouteStatisticsTargetSet targets, List<Entity> matches)
         {
-            List<Entity> result = new();
-            m_ControllerDedupe.Clear();
-
-            // 遍历所有路径源实体
-            using NativeArray<Entity> entities = m_PathSourceQuery.ToEntityArray(Allocator.Temp);
-            for (int i = 0; i < entities.Length; i++)
+            if (!m_EntityManager.Exists(source) || m_EntityManager.HasComponent<Deleted>(source) ||
+                MatchSourceReason(source, targets) == MatchKind.None) return;
+            if (NeedsPublicTransportGate(source))
             {
-                Entity source = entities[i];
-                MatchKind reason = MatchSourceReason(source, targetSet);
-                if (reason == MatchKind.None)
-                {
-                    continue;
-                }
-
-                // 公共交通闸门：需要 CurrentVehicle 具有 PublicTransport 组件才通过
-                if (NeedsPublicTransportGate(source) &&
-                    (!m_EntityManager.HasComponent<CurrentVehicle>(source) ||
-                     !m_EntityManager.Exists(m_EntityManager.GetComponentData<CurrentVehicle>(source).m_Vehicle) ||
-                     !m_EntityManager.HasComponent<Game.Vehicles.PublicTransport>(m_EntityManager.GetComponentData<CurrentVehicle>(source).m_Vehicle)))
-                {
-                    continue;
-                }
-
-                // 按控制器去重：有控制器的实体用控制器代替
-                Entity controller = ResolveController(source);
-                if (controller != Entity.Null)
-                {
-                    if (m_ControllerDedupe.Add(controller))
-                    {
-                        result.Add(controller);
-                    }
-
-                    continue;
-                }
-
-                // 无控制器则直接按源实体去重
-                if (m_ControllerDedupe.Add(source))
-                {
-                    result.Add(source);
-                }
+                var vehicle = m_EntityManager.GetComponentData<CurrentVehicle>(source).m_Vehicle;
+                if (!m_EntityManager.Exists(vehicle) || !m_EntityManager.HasComponent<Game.Vehicles.PublicTransport>(vehicle)) return;
             }
-
-            return result;
+            var controller = ResolveController(source);
+            var key = controller == Entity.Null ? source : controller;
+            if (m_ControllerDedupe.Add(key)) matches.Add(key);
         }
 
-        // 构建活跃源记录列表：包含选中实体自身、载具、乘客、家庭成员及匹配的路径源
         private List<MatchedPathSourceRecord> BuildActiveSourceRecords(RouteStatisticsSelectionContext context, List<Entity> matchedPathSources)
         {
             List<MatchedPathSourceRecord> result = new();
@@ -274,9 +298,9 @@ namespace Transit_Scope.code
 
             // 追补公交乘客：如果实体有 LayoutElement，说明是多车厢公交，收集所有车厢的乘客
             if (m_EntityManager.HasBuffer<LayoutElement>(selectedEntity) &&
-                m_EntityManager.GetBuffer<LayoutElement>(selectedEntity).Length > 0)
+                m_EntityManager.GetBuffer<LayoutElement>(selectedEntity, true).Length > 0)
             {
-                DynamicBuffer<LayoutElement> layouts = m_EntityManager.GetBuffer<LayoutElement>(selectedEntity);
+                DynamicBuffer<LayoutElement> layouts = m_EntityManager.GetBuffer<LayoutElement>(selectedEntity, true);
                 for (int i = 0; i < layouts.Length; i++)
                 {
                     Entity vehicle = layouts[i].m_Vehicle;
@@ -295,7 +319,7 @@ namespace Transit_Scope.code
             else if (m_EntityManager.HasBuffer<Passenger>(selectedEntity))
             {
                 // 普通载具：直接收集所有乘客
-                DynamicBuffer<Passenger> passengers = m_EntityManager.GetBuffer<Passenger>(selectedEntity);
+                DynamicBuffer<Passenger> passengers = m_EntityManager.GetBuffer<Passenger>(selectedEntity, true);
                 for (int i = 0; i < passengers.Length; i++)
                 {
                     AddSourceRecord(passengers[i].m_Passenger, result);
@@ -305,7 +329,7 @@ namespace Transit_Scope.code
             // 追补家庭成员：收集所有 HouseholdCitizen 及其载具
             if (m_EntityManager.HasBuffer<HouseholdCitizen>(selectedEntity))
             {
-                DynamicBuffer<HouseholdCitizen> householdCitizens = m_EntityManager.GetBuffer<HouseholdCitizen>(selectedEntity);
+                DynamicBuffer<HouseholdCitizen> householdCitizens = m_EntityManager.GetBuffer<HouseholdCitizen>(selectedEntity, true);
                 for (int i = 0; i < householdCitizens.Length; i++)
                 {
                     Entity citizen = householdCitizens[i].m_Citizen;
@@ -340,110 +364,28 @@ namespace Transit_Scope.code
             // 空实体、不存在、无 PathElement 或已去重则跳过
             if (sourceEntity == Entity.Null ||
                 !m_EntityManager.Exists(sourceEntity) ||
-                !m_EntityManager.HasBuffer<PathElement>(sourceEntity) ||
+                (!m_EntityManager.HasBuffer<PathElement>(sourceEntity) &&
+                 !m_EntityManager.HasComponent<HumanCurrentLane>(sourceEntity)) ||
                 !m_SourceSet.Add(sourceEntity))
             {
                 return;
             }
 
             // 获取路径信息
-            PathInformation info = m_EntityManager.HasComponent<PathInformation>(sourceEntity)
-                ? m_EntityManager.GetComponentData<PathInformation>(sourceEntity)
-                : default;
-
-            // 计算路径起始索引（PathOwner 从当前元素位置算起）
-            int startIndex = 0;
-            if (m_EntityManager.HasComponent<PathOwner>(sourceEntity))
-            {
-                DynamicBuffer<PathElement> elements = m_EntityManager.GetBuffer<PathElement>(sourceEntity);
-                startIndex = math.clamp(m_EntityManager.GetComponentData<PathOwner>(sourceEntity).m_ElementIndex, 0, elements.Length);
-            }
-
-            // 构建剩余道路边列表
-            TryBuildRemainingEdges(sourceEntity, startIndex, m_WorkingEdges);
-
-            // 组装记录
-            MatchedPathSourceRecord record = new()
-            {
-                SourceEntity = sourceEntity,
-                ControllerEntity = ResolveController(sourceEntity),
-                Destination = info.m_Destination,
-                CurrentEdge = ResolveCurrentEdge(sourceEntity),
-                Methods = info.m_Methods,
-                VisualizationKind = ClassifyVisualizationKind(sourceEntity),  // 交通分类
-                NormalizedRouteKey = ComputeNormalizedRouteKey(m_WorkingEdges, info.m_Destination)  // 路线归一化键值
-            };
-
-            record.RemainingEdges.AddRange(m_WorkingEdges);
+            var record = new MatchedPathSourceRecord { SourceEntity = sourceEntity };
             result.Add(record);
         }
 
         // 聚合：将匹配源按可视化类型分组，再按路线键值合并，最终输出 9 个有序桶
         private List<RouteStatisticsBucket> Aggregate(List<MatchedPathSourceRecord> matchedSources)
         {
-            // 桶映射：按可视化类型分组
-            Dictionary<RouteVisualizationKind, RouteStatisticsBucket> bucketMap = new();
-            // 行映射：按 (类型, 路线键值) 分组，用于桶内合并相同路线
-            Dictionary<(RouteVisualizationKind Kind, ulong RouteKey), RouteStatisticsLineItem> lineMap = new();
-
-            // 预初始化所有 9 个桶（保证无流量时也输出完整桶集合）
-            for (int i = 0; i < RouteVisualizationKinds.Ordered.Length; i++)
-            {
-                RouteVisualizationKind kind = RouteVisualizationKinds.Ordered[i];
-                bucketMap[kind] = new RouteStatisticsBucket
-                {
-                    Kind = kind
-                };
-            }
-
-            // 遍历匹配源，分配到对应桶和行
-            for (int i = 0; i < matchedSources.Count; i++)
-            {
-                MatchedPathSourceRecord source = matchedSources[i];
-
-                if (!bucketMap.TryGetValue(source.VisualizationKind, out RouteStatisticsBucket bucket))
-                {
-                    bucket = new RouteStatisticsBucket
-                    {
-                        Kind = source.VisualizationKind
-                    };
-                    bucketMap.Add(source.VisualizationKind, bucket);
-                }
-
-                bucket.SourceCount++;
-
-                // 按路线键值分组，相同路线的源合并为一行
-                (RouteVisualizationKind, ulong) lineKey = (source.VisualizationKind, source.NormalizedRouteKey);
-                if (!lineMap.TryGetValue(lineKey, out RouteStatisticsLineItem line))
-                {
-                    line = new RouteStatisticsLineItem
-                    {
-                        RouteKey = source.NormalizedRouteKey.ToString(),
-                        SourceCount = 0,
-                        SampleEdgeCount = source.RemainingEdges.Count,
-                        SampleSourceIndex = source.SourceEntity.Index
-                    };
-                    lineMap.Add(lineKey, line);
-                    bucket.Lines.Add(line);
-                }
-
-                line.SourceCount++;
-            }
-
-            // 按固定顺序输出桶，桶内行按 sourceCount 降序排列
-            List<RouteStatisticsBucket> result = new(RouteVisualizationKinds.Ordered.Length);
-            for (int i = 0; i < RouteVisualizationKinds.Ordered.Length; i++)
-            {
-                RouteVisualizationKind kind = RouteVisualizationKinds.Ordered[i];
-                RouteStatisticsBucket bucket = bucketMap[kind];
-                bucket.Lines.Sort((left, right) => right.SourceCount.CompareTo(left.SourceCount));
-                result.Add(bucket);
-            }
-
-            return result;
+            var buckets = new List<RouteStatisticsBucket>();
+            foreach (var kind in RouteVisualizationKinds.Ordered)
+                buckets.Add(new RouteStatisticsBucket { Kind = kind, Color = OverlayColors.RouteHex(kind) });
+            foreach (var source in matchedSources) buckets[(int)source.VisualizationKind].SourceCount++;
+            return buckets;
         }
 
-        // 判断路径源是否命中目标集：检测 PathElement、Target、CurrentLane、NavigationLane 四种方式
         private MatchKind MatchSourceReason(Entity source, RouteStatisticsTargetSet targetSet)
         {
             if (!m_EntityManager.Exists(source))
@@ -452,21 +394,10 @@ namespace Transit_Scope.code
             }
 
             // 方式 1：PathOwner 持有 PathElement，检测 path element 的 target 是否在目标集中
-            if (m_EntityManager.HasComponent<PathOwner>(source) && m_EntityManager.HasBuffer<PathElement>(source))
+            foreach (var pathElement in RemainingPath(source))
             {
-                PathOwner pathOwner = m_EntityManager.GetComponentData<PathOwner>(source);
-                DynamicBuffer<PathElement> pathElements = m_EntityManager.GetBuffer<PathElement>(source);
-                int startIndex = math.clamp(pathOwner.m_ElementIndex, 0, pathElements.Length);
-
-                for (int i = startIndex; i < pathElements.Length; i++)
-                {
-                    PathElement pathElement = pathElements[i];
-                    if ((pathElement.m_Flags & PathElementFlags.Action) == 0 &&
-                        targetSet.Targets.Contains(pathElement.m_Target))
-                    {
-                        return MatchKind.PathElementTarget;
-                    }
-                }
+                if ((pathElement.m_Flags & PathElementFlags.Action) == 0 && targetSet.Targets.Contains(pathElement.m_Target))
+                    return MatchKind.PathElementTarget;
             }
 
             // 方式 2：直接 Target 组件命中
@@ -582,12 +513,13 @@ namespace Transit_Scope.code
         // 递归展开子对象及其子结构
         private void AddSubObjects(Entity entity, RouteStatisticsTargetSet targetSet)
         {
+            Watch(entity, ComponentType.ReadOnly<Game.Objects.SubObject>());
             if (!m_EntityManager.Exists(entity) || !m_EntityManager.HasBuffer<Game.Objects.SubObject>(entity))
             {
                 return;
             }
 
-            DynamicBuffer<Game.Objects.SubObject> subObjects = m_EntityManager.GetBuffer<Game.Objects.SubObject>(entity);
+            DynamicBuffer<Game.Objects.SubObject> subObjects = m_EntityManager.GetBuffer<Game.Objects.SubObject>(entity, true);
             for (int i = 0; i < subObjects.Length; i++)
             {
                 Entity subObject = subObjects[i].m_SubObject;
@@ -602,12 +534,13 @@ namespace Transit_Scope.code
         // 展开子网络：将子网络的子车道加入目标集
         private void AddSubNets(Entity entity, RouteStatisticsTargetSet targetSet)
         {
+            Watch(entity, ComponentType.ReadOnly<Game.Net.SubNet>());
             if (!m_EntityManager.Exists(entity) || !m_EntityManager.HasBuffer<Game.Net.SubNet>(entity))
             {
                 return;
             }
 
-            DynamicBuffer<Game.Net.SubNet> subNets = m_EntityManager.GetBuffer<Game.Net.SubNet>(entity);
+            DynamicBuffer<Game.Net.SubNet> subNets = m_EntityManager.GetBuffer<Game.Net.SubNet>(entity, true);
             for (int i = 0; i < subNets.Length; i++)
             {
                 AddSubLanes(subNets[i].m_SubNet, targetSet);
@@ -617,15 +550,17 @@ namespace Transit_Scope.code
         // 展开子区域及其嵌套子结构
         private void AddSubAreas(Entity entity, RouteStatisticsTargetSet targetSet)
         {
+            Watch(entity, ComponentType.ReadOnly<Game.Areas.SubArea>());
             if (!m_EntityManager.Exists(entity) || !m_EntityManager.HasBuffer<Game.Areas.SubArea>(entity))
             {
                 return;
             }
 
-            DynamicBuffer<Game.Areas.SubArea> subAreas = m_EntityManager.GetBuffer<Game.Areas.SubArea>(entity);
+            DynamicBuffer<Game.Areas.SubArea> subAreas = m_EntityManager.GetBuffer<Game.Areas.SubArea>(entity, true);
             for (int i = 0; i < subAreas.Length; i++)
             {
                 Entity area = subAreas[i].m_Area;
+                targetSet.Add(area);
                 AddSubLanes(area, targetSet);
                 AddSubAreas(area, targetSet);  // 递归展开嵌套区域
             }
@@ -634,15 +569,18 @@ namespace Transit_Scope.code
         // 展开子车道：只加入具有有效 PathMethods 的子车道
         private void AddSubLanes(Entity entity, RouteStatisticsTargetSet targetSet)
         {
+            Watch(entity, ComponentType.ReadOnly<Game.Net.SubLane>());
             if (!m_EntityManager.Exists(entity) || !m_EntityManager.HasBuffer<Game.Net.SubLane>(entity))
             {
                 return;
             }
 
-            DynamicBuffer<Game.Net.SubLane> subLanes = m_EntityManager.GetBuffer<Game.Net.SubLane>(entity);
+            DynamicBuffer<Game.Net.SubLane> subLanes = m_EntityManager.GetBuffer<Game.Net.SubLane>(entity, true);
             for (int i = 0; i < subLanes.Length; i++)
             {
-                if (subLanes[i].m_PathMethods != 0)
+                if (subLanes[i].m_PathMethods != 0 ||
+                    m_EntityManager.HasComponent<Game.Net.PedestrianLane>(subLanes[i].m_SubLane) ||
+                    m_EntityManager.HasComponent<Game.Net.AreaLane>(subLanes[i].m_SubLane))
                 {
                     targetSet.Add(subLanes[i].m_SubLane);
                 }
@@ -650,40 +588,167 @@ namespace Transit_Scope.code
         }
 
         // 构建剩余道路边列表：从起始索引开始提取非重复的道路边（跳过当前边）
-        private bool TryBuildRemainingEdges(Entity source, int startIndex, List<Entity> edges)
+        private IEnumerable<PathElement> RemainingPath(Entity source)
         {
-            edges.Clear();
-
-            if (!m_EntityManager.HasBuffer<PathElement>(source))
+            PathElement last = default;
+            Entity owner = source;
+            for (int pass = 0; pass < 2; pass++)
             {
-                return false;
+                if (m_EntityManager.HasBuffer<PathElement>(owner))
+                {
+                    var path = m_EntityManager.GetBuffer<PathElement>(owner, true);
+                    int start = m_EntityManager.HasComponent<PathOwner>(owner)
+                        ? math.clamp(m_EntityManager.GetComponentData<PathOwner>(owner).m_ElementIndex, 0, path.Length) : 0;
+                    if (pass == 1 && last.m_Target != Entity.Null)
+                    {
+                        for (int i = start; i < path.Length; i++)
+                            if (path[i].m_Target == last.m_Target && path[i].m_TargetDelta.Equals(last.m_TargetDelta))
+                            {
+                                start = i + 1;
+                                break;
+                            }
+                    }
+                    for (int i = start; i < path.Length; i++)
+                    {
+                        last = path[i];
+                        yield return last;
+                    }
+                }
+                if (pass != 0 || !m_EntityManager.HasComponent<HumanCurrentLane>(source) ||
+                    !m_EntityManager.HasComponent<Game.Creatures.GroupMember>(source)) yield break;
+                owner = m_EntityManager.GetComponentData<Game.Creatures.GroupMember>(source).m_Leader;
+                if (owner == source || !m_EntityManager.Exists(owner)) yield break;
+            }
+        }
+
+        private RouteTrack CollectOverlayPath(MatchedPathSourceRecord record)
+        {
+            Entity source = record.SourceEntity;
+            if (m_EntityManager.HasComponent<CurrentVehicle>(source) &&
+                m_EntityManager.Exists(m_EntityManager.GetComponentData<CurrentVehicle>(source).m_Vehicle))
+                return null;
+            Entity mover = source;
+            if (m_EntityManager.HasBuffer<LayoutElement>(source))
+            {
+                var layout = m_EntityManager.GetBuffer<LayoutElement>(source, true);
+                if (layout.Length > 0) mover = layout[0].m_Vehicle;
+            }
+            if (!m_EntityManager.Exists(mover)) return null;
+            RouteTrack track = new(mover, record.VisualizationKind) { Source = source };
+            if (record.VisualizationKind == RouteVisualizationKind.Human &&
+                m_EntityManager.HasComponent<HumanNavigation>(mover) &&
+                m_EntityManager.HasComponent<HumanCurrentLane>(mover) &&
+                !m_EntityManager.HasComponent<Game.Objects.Unspawned>(mover))
+                track.HasWalkingHead = true;
+            bool endOfLeg = false;
+            void Add(Entity lane, float2 range)
+            {
+                if (endOfLeg || lane == Entity.Null) return;
+                if (m_EntityManager.HasComponent<Game.Net.ParkingLane>(lane) ||
+                    m_EntityManager.HasComponent<Game.Routes.Position>(lane) ||
+                    m_EntityManager.HasComponent<Game.Routes.TransportStop>(lane) ||
+                    (m_EntityManager.HasComponent<Game.Net.ConnectionLane>(lane) &&
+                     (m_EntityManager.GetComponentData<Game.Net.ConnectionLane>(lane).m_Flags & ConnectionLaneFlags.Parking) != 0))
+                {
+                    endOfLeg = true;
+                    return;
+                }
+                if (range.x == range.y || !math.all(math.isfinite(range))) return;
+                int last = track.Steps.Count - 1;
+                if (last >= 0)
+                {
+                    var previous = track.Steps[last];
+                    float sign = math.sign(range.y - range.x);
+                    if (previous.Lane == lane && sign == math.sign(previous.Range.y - previous.Range.x) &&
+                        sign * range.x <= sign * previous.Range.y && sign * range.y >= sign * previous.Range.x)
+                    {
+                        track.Steps[last] = (lane, new float2(previous.Range.x, sign * math.max(sign * previous.Range.y, sign * range.y)));
+                        return;
+                    }
+                }
+                track.Steps.Add((lane, math.saturate(range)));
             }
 
-            DynamicBuffer<PathElement> elements = m_EntityManager.GetBuffer<PathElement>(source);
-            Entity currentEdge = ResolveCurrentEdge(source);
-            Entity lastEdge = Entity.Null;
-
-            for (int i = startIndex; i < elements.Length; i++)
+            if (m_EntityManager.HasComponent<CarCurrentLane>(mover))
             {
-                // 将 PathElement 的 target 解析为道路边；这是路径统计内部逻辑，不参与场景选择。
-                Entity edge = ResolvePathTargetEdge(elements[i].m_Target);
-                if (edge == Entity.Null || edge == lastEdge)
+                var current = m_EntityManager.GetComponentData<CarCurrentLane>(mover);
+                Add(current.m_Lane, current.m_CurvePosition.xz);
+            }
+            else if (m_EntityManager.HasComponent<HumanCurrentLane>(mover))
+            {
+                var current = m_EntityManager.GetComponentData<HumanCurrentLane>(mover);
+                Add(current.m_Lane, current.m_CurvePosition);
+            }
+            else if (m_EntityManager.HasComponent<TrainCurrentLane>(mover))
+            {
+                var current = m_EntityManager.GetComponentData<TrainCurrentLane>(mover).m_Front;
+                Add(current.m_Lane, current.m_CurvePosition.yw);
+            }
+            else if (m_EntityManager.HasComponent<WatercraftCurrentLane>(mover))
+            {
+                var current = m_EntityManager.GetComponentData<WatercraftCurrentLane>(mover);
+                Add(current.m_Lane, current.m_CurvePosition.xz);
+            }
+            else if (m_EntityManager.HasComponent<AircraftCurrentLane>(mover))
+            {
+                var current = m_EntityManager.GetComponentData<AircraftCurrentLane>(mover);
+                Add(current.m_Lane, current.m_CurvePosition.xz);
+            }
+            if (track.Steps.Count > 0 && m_EntityManager.HasComponent<Game.Objects.Transform>(mover))
+            {
+                var head = track.Steps[0];
+                if (m_EntityManager.HasComponent<Curve>(head.Lane))
                 {
-                    continue;  // 跳过无效边和连续重复边
+                    var curve = m_EntityManager.GetComponentData<Curve>(head.Lane).m_Bezier;
+                    Colossal.Mathematics.MathUtils.Distance(curve, track.RenderPosition(m_EntityManager, m_Rendering), out float t);
+                    head.Range.x = head.Range.x < head.Range.y ? math.min(t, head.Range.x) : math.max(t, head.Range.x);
+                    track.Steps[0] = head;
                 }
-
-                // 跳过当前所在边（只统计剩余路径）
-                if (edges.Count == 0 && currentEdge != Entity.Null && edge == currentEdge)
+            }
+            if (m_EntityManager.HasBuffer<CarNavigationLane>(source))
+            {
+                var nav = m_EntityManager.GetBuffer<CarNavigationLane>(source, true);
+                for (int i = 0; i < nav.Length; i++) Add(nav[i].m_Lane, nav[i].m_CurvePosition);
+            }
+            if (m_EntityManager.HasBuffer<TrainNavigationLane>(source))
+            {
+                var nav = m_EntityManager.GetBuffer<TrainNavigationLane>(source, true);
+                for (int i = 0; i < nav.Length; i++) Add(nav[i].m_Lane, nav[i].m_CurvePosition);
+            }
+            if (m_EntityManager.HasBuffer<WatercraftNavigationLane>(source))
+            {
+                var nav = m_EntityManager.GetBuffer<WatercraftNavigationLane>(source, true);
+                for (int i = 0; i < nav.Length; i++) Add(nav[i].m_Lane, nav[i].m_CurvePosition);
+            }
+            if (m_EntityManager.HasBuffer<AircraftNavigationLane>(source))
+            {
+                var nav = m_EntityManager.GetBuffer<AircraftNavigationLane>(source, true);
+                for (int i = 0; i < nav.Length; i++) Add(nav[i].m_Lane, nav[i].m_CurvePosition);
+            }
+            bool walking = record.VisualizationKind == RouteVisualizationKind.Human;
+            foreach (var step in RemainingPath(source))
+            {
+                if (endOfLeg) break;
+                Entity target = step.m_Target;
+                if (!m_EntityManager.Exists(target)) continue;
+                bool secondary = (step.m_Flags & PathElementFlags.Secondary) != 0;
+                var flags = m_EntityManager.HasComponent<Game.Net.ConnectionLane>(target)
+                    ? m_EntityManager.GetComponentData<Game.Net.ConnectionLane>(target).m_Flags : 0;
+                if (walking ? secondary || m_EntityManager.HasComponent<Game.Net.CarLane>(target) ||
+                        (flags & (ConnectionLaneFlags.Road | ConnectionLaneFlags.Parking)) != 0
+                    : (!secondary && m_EntityManager.HasComponent<Game.Net.PedestrianLane>(target)) ||
+                        (flags & (ConnectionLaneFlags.Parking | (secondary ? 0 : ConnectionLaneFlags.Pedestrian))) != 0)
+                    break;
+                if ((step.m_Flags & PathElementFlags.Action) != 0)
                 {
-                    lastEdge = edge;
+                    if (!walking || m_EntityManager.HasComponent<Game.Routes.TransportStop>(target) ||
+                        m_EntityManager.HasComponent<Game.Routes.Position>(target) ||
+                        m_EntityManager.HasComponent<Game.Net.ParkingLane>(target)) break;
                     continue;
                 }
-
-                edges.Add(edge);
-                lastEdge = edge;
+                Add(target, step.m_TargetDelta);
             }
-
-            return edges.Count > 0;
+            return track;
         }
 
         // 解析实体的控制器：有 Controller 组件时返回其控制器实体
@@ -698,153 +763,10 @@ namespace Transit_Scope.code
             return controller != Entity.Null && m_EntityManager.Exists(controller) ? controller : Entity.Null;
         }
 
-        // 解析当前所在道路边：根据实体类型（人/车/火车/船/飞机）从对应 CurrentLane 提取
-        private Entity ResolveCurrentEdge(Entity source)
-        {
-            if (source == Entity.Null || !m_EntityManager.Exists(source))
-            {
-                return Entity.Null;
-            }
-
-            if (m_EntityManager.HasComponent<HumanCurrentLane>(source))
-            {
-                return ResolvePathTargetEdge(m_EntityManager.GetComponentData<HumanCurrentLane>(source).m_Lane);
-            }
-
-            if (m_EntityManager.HasComponent<CarCurrentLane>(source))
-            {
-                return ResolvePathTargetEdge(m_EntityManager.GetComponentData<CarCurrentLane>(source).m_Lane);
-            }
-
-            if (m_EntityManager.HasComponent<TrainCurrentLane>(source))
-            {
-                TrainCurrentLane currentLane = m_EntityManager.GetComponentData<TrainCurrentLane>(source);
-                // 火车优先使用前车道，为空时回退到后车道
-                Entity lane = currentLane.m_Front.m_Lane != Entity.Null ? currentLane.m_Front.m_Lane : currentLane.m_Rear.m_Lane;
-                return ResolvePathTargetEdge(lane);
-            }
-
-            if (m_EntityManager.HasComponent<WatercraftCurrentLane>(source))
-            {
-                return ResolvePathTargetEdge(m_EntityManager.GetComponentData<WatercraftCurrentLane>(source).m_Lane);
-            }
-
-            if (m_EntityManager.HasComponent<AircraftCurrentLane>(source))
-            {
-                return ResolvePathTargetEdge(m_EntityManager.GetComponentData<AircraftCurrentLane>(source).m_Lane);
-            }
-
-            return Entity.Null;
-        }
-
-        // 路线统计用：从 PathElement target 或 CurrentLane 逐层回溯到道路边。
-        private Entity ResolvePathTargetEdge(Entity entity)
-        {
-            const int maxDepth = 16;
-            Entity current = entity;
-
-            for (int depth = 0; depth < maxDepth; depth++)
-            {
-                if (current == Entity.Null || !m_EntityManager.Exists(current))
-                {
-                    break;
-                }
-
-                if (IsRoadEdge(current))
-                {
-                    return current;
-                }
-
-                if (TryGetPathTargetParent(current, out Entity parent))
-                {
-                    current = parent;
-                    continue;
-                }
-
-                break;
-            }
-
-            return Entity.Null;
-        }
-
-        private bool TryGetPathTargetParent(Entity entity, out Entity parent)
-        {
-            parent = Entity.Null;
-
-            if (entity == Entity.Null || !m_EntityManager.Exists(entity))
-            {
-                return false;
-            }
-
-            if (m_EntityManager.HasComponent<Game.Tools.Temp>(entity))
-            {
-                Entity original = m_EntityManager.GetComponentData<Game.Tools.Temp>(entity).m_Original;
-                if (IsUsablePathParent(entity, original))
-                {
-                    parent = original;
-                    return true;
-                }
-            }
-
-            if (m_EntityManager.HasComponent<Game.Common.Owner>(entity))
-            {
-                Entity owner = m_EntityManager.GetComponentData<Game.Common.Owner>(entity).m_Owner;
-                if (IsUsablePathParent(entity, owner))
-                {
-                    parent = owner;
-                    return true;
-                }
-            }
-
-            if (m_EntityManager.HasComponent<Game.Common.Target>(entity))
-            {
-                Entity target = m_EntityManager.GetComponentData<Game.Common.Target>(entity).m_Target;
-                if (IsUsablePathParent(entity, target))
-                {
-                    parent = target;
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private bool IsUsablePathParent(Entity entity, Entity parent)
-        {
-            return parent != Entity.Null &&
-                   parent != entity &&
-                   m_EntityManager.Exists(parent);
-        }
-
-        private bool IsRoadEdge(Entity entity)
-        {
-            return entity != Entity.Null &&
-                   m_EntityManager.Exists(entity) &&
-                   m_EntityManager.HasComponent<Game.Net.Edge>(entity);
-        }
-
-        // 计算路线归一化键值：基于目的地和剩余边的 Index/Version 做 FNV-1a 风格哈希
-        private static ulong ComputeNormalizedRouteKey(List<Entity> edges, Entity destination)
-        {
-            unchecked
-            {
-                ulong hash = 1469598103934665603UL;  // FNV-1a 初始偏移值
-                hash = (hash ^ (uint)destination.Index) * 1099511628211UL;
-                hash = (hash ^ (uint)destination.Version) * 1099511628211UL;
-
-                for (int i = 0; i < edges.Count; i++)
-                {
-                    hash = (hash ^ (uint)edges[i].Index) * 1099511628211UL;
-                    hash = (hash ^ (uint)edges[i].Version) * 1099511628211UL;
-                }
-
-                return hash;
-            }
-        }
-
-        // 交通分类主入口：按优先级从高到低判断（非车类 → 车类细分）
         private RouteVisualizationKind ClassifyVisualizationKind(Entity sourceEntity)
         {
+            if (m_EntityManager.HasComponent<HumanCurrentLane>(sourceEntity))
+                return RouteVisualizationKind.Human;
             // 人类
             if (HasAnyClassificationComponent<Human>(sourceEntity))
             {

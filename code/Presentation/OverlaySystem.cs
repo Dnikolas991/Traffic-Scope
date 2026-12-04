@@ -10,29 +10,67 @@ using UnityEngine;
 
 namespace Transit_Scope.code
 {
-    // 世界空间覆盖层系统：仅负责绘制悬停高亮反馈，选中态视觉效果交给原版游戏处理
+    // Draws cached route bands and the active hover highlight.
     public partial class OverlaySystem : GameSystemBase
     {
         private SelectionToolSystem m_ToolSystem;
+        private TrafficFlowSystem m_FlowSystem;
+        private RouteBandRenderer m_Routes;
+        private PrefabSystem m_Prefabs;
+        private RenderingSystem m_Rendering;
+        private EntityQuery m_Config;
         private OverlayRenderSystem m_OverlayRenderSystem;
 
         protected override void OnCreate()
         {
             base.OnCreate();
 
+            m_Routes = new RouteBandRenderer();
+            m_Prefabs = World.GetOrCreateSystemManaged<PrefabSystem>();
+            m_Rendering = World.GetOrCreateSystemManaged<RenderingSystem>();
+            m_Config = GetEntityQuery(ComponentType.ReadOnly<RouteConfigurationData>());
+            m_FlowSystem = World.GetOrCreateSystemManaged<TrafficFlowSystem>();
             m_ToolSystem = World.GetOrCreateSystemManaged<SelectionToolSystem>();
             m_OverlayRenderSystem = World.GetOrCreateSystemManaged<OverlayRenderSystem>();
 
             Logger.Info("OverlaySystem 已启动，仅绘制悬停高亮。");
         }
 
+        protected override void OnDestroy()
+        {
+            m_Routes.Dispose();
+            base.OnDestroy();
+        }
+
         protected override void OnUpdate()
         {
             // 获取 Overlay 渲染缓冲区并等待作业完成
-            OverlayRenderSystem.Buffer overlayBuffer = m_OverlayRenderSystem.GetBuffer(out JobHandle bufferHandle);
-            bufferHandle.Complete();
+            if (!m_ToolSystem.IsSelecting)
+            {
+                m_Routes.Clear();
+                return;
+            }
 
-            DrawHoveredOverlay(overlayBuffer);
+
+            var snapshot = m_FlowSystem.CurrentSnapshot;
+            if (snapshot != null && snapshot.Context.SelectedEntity == m_ToolSystem.SelectedSourceEntity &&
+                EntityManager.Exists(snapshot.Context.SelectedEntity) &&
+                !EntityManager.HasComponent<Game.Common.Deleted>(snapshot.Context.SelectedEntity))
+            {
+                if (!m_Config.IsEmptyIgnoreFilter)
+                {
+                    m_Routes.SetSnapshot(snapshot, m_Config.GetSingleton<RouteConfigurationData>(), m_Prefabs);
+                    m_Routes.UpdatePositions(EntityManager, m_Rendering);
+                }
+                else m_Routes.Clear();
+            }
+            else m_Routes.Clear();
+            if (m_ToolSystem.ShouldRenderHoverOverlay)
+            {
+                var overlayBuffer = m_OverlayRenderSystem.GetBuffer(out JobHandle handle);
+                handle.Complete();
+                DrawHoveredOverlay(overlayBuffer);
+            }
         }
 
         // 绘制悬停覆盖层：根据悬停类型分发到对应的绘制函数

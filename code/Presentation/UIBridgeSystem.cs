@@ -100,6 +100,8 @@ namespace Transit_Scope.code
         }
 
         // 向前端推送统计面板数据（JSON 序列化）
+        private RouteStatisticsPanelPayload m_LastStats;
+
         internal void PresentStats(RouteStatisticsPanelPayload stats)
         {
             if (stats == null)
@@ -108,6 +110,14 @@ namespace Transit_Scope.code
                 return;
             }
 
+            if (m_LastStats != null && stats.Buckets.Count == m_LastStats.Buckets.Count)
+            {
+                bool same = true;
+                for (int i = 0; i < stats.Buckets.Count; i++)
+                    same &= stats.Buckets[i].SourceCount == m_LastStats.Buckets[i].SourceCount;
+                if (same) return;
+            }
+            m_LastStats = stats;
             m_HasStatsBinding.Update(true);
             string json = stats.ToJson();
             m_StatsJsonBinding.Update(json);
@@ -126,6 +136,7 @@ namespace Transit_Scope.code
                 return;
             }
 
+            m_LastStats = null;
             m_HasStatsBinding.Update(false);
             m_StatsJsonBinding.Update(string.Empty);
         }

@@ -1032,15 +1032,15 @@ private RouteVisualizationKind ClassifyCarLikeEntity(Entity sourceEntity)
 
 ### 从当前项目提取到的经验
 
-> 当前项目 Transit Scope **未实现自定义设置项/设置页面**。Mod 不提供自定义颜色、快捷键或其他用户可配置选项。依赖 `I18n EveryWhere` Mod（ID: 75426）处理本地化。
+Transit Scope 采用了一种**轻量化、解耦**的本地化方案：后端只传输原始数据/类型枚举，前端负责将其映射为本地化键值，并依赖第三方 Mod `I18n EveryWhere` 进行资源加载。
 
 **8.1 本地化文件组织**：
 
-`lang/` 目录下按语言代码命名的 JSON 文件：
+`lang/` 目录下按语言代码（ISO 标准）命名的 JSON 文件。这种结构是 `I18n EveryWhere` 识别的标准路径。
 
 ```
 lang/
-├── en-US.json      ← 英语（默认回退语言）
+├── en-US.json      ← 英语（必须存在，作为兜底）
 ├── zh-HANS.json    ← 简体中文
 └── de-DE.json      ← 德语
 ```
@@ -1056,7 +1056,60 @@ lang/
 }
 ```
 
-**8.2 .csproj 中的本地化文件部署**：
+**8.2 C#-UI 数据传输模式**：
+
+后端不直接发送翻译后的字符串，而是发送枚举名或稳定的 Key。
+
+```csharp
+// code/Analysis/RouteStatisticsModels.cs
+[DataMember(Name = "kind")]
+public RouteVisualizationKind Kind { get; set; } // 发送枚举值
+```
+
+**8.3 前端本地化适配器 (UI/src/localization.ts)**：
+
+封装 `cs2/l10n` 的 `useLocalization` Hook，提供统一的占位符处理和错误回退逻辑。
+
+```tsx
+import { useLocalization } from "cs2/l10n";
+
+export const useTranslate = () => {
+    const { translate: gameTranslate } = useLocalization();
+
+    return useCallback((key: string | undefined, fallback: string, arg?: string): string => {
+        if (!key) return fallback;
+        const translated = gameTranslate(key, fallback);
+
+        // 如果翻译结果与 key 相同，说明找不到对应的本地化条目
+        if (!translated || translated === key) return fallback;
+
+        // 处理 {0} 占位符替换
+        if (arg !== undefined) return translated.replace("{0}", arg);
+        return translated;
+    }, [gameTranslate]);
+};
+```
+
+**8.4 键值映射模式 (UI/src/StatsPanel.tsx)**：
+
+在组件层定义一个 Map，将后端枚举映射到 `lang/*.json` 中的键值。
+
+```tsx
+// 映射表：将后端枚举转换为本地化键
+const kindLabelKeyMap: Record<RouteVisualizationKind, string> = {
+    CargoFreight: "stats.item.cargo",
+    PrivateCar: "stats.item.private_cars",
+    // ...
+};
+
+// 使用
+const translate = useTranslate();
+const label = translate(kindLabelKeyMap[bucket.kind], bucket.kind);
+```
+
+**8.5 构建与部署集成**：
+
+在 `.csproj` 中确保 `lang/` 文件夹及其内容被复制到构建输出目录。
 
 ```xml
 <ItemGroup>
@@ -1068,36 +1121,33 @@ lang/
 
 **【当前项目特例】** 构建时将所有 `lang/**/*.json` 文件复制到输出目录，配合 `I18n EveryWhere` 的约定路径加载。
 
-**8.3 发布配置中的依赖声明**：
+**8.6 声明依赖**：
+
+在 `Properties/PublishConfiguration.xml` 中声明对 `I18n EveryWhere` 的依赖，确保用户在安装此 Mod 时自动安装翻译支持。
 
 ```xml
-<!-- Properties/PublishConfiguration.xml -->
 <Dependency Id="75426" DisplayName="I18n EveryWhere" />
 ```
 
 **【CS2 特有】** `PublishConfiguration.xml` 中声明的 `Dependency` 在发布到 PDX Mods 时生效，游戏启动时会确保依赖 Mod 先加载。
 
-**8.4 前端本地化**：
-
-使用 `cs2/l10n` 的 `useLocalization()` Hook：
-
-```tsx
-import { useLocalization } from "cs2/l10n";
-
-const { translate } = useLocalization();
-const text = translate("stats.title.main", "Transit Statistics");
-// 如果当前语言有对应翻译则返回翻译文本，否则返回 fallback
-```
-
 ### 通用化后的开发指导
 
-**本地化方案选择**：
+**最佳实践总结**：
 
-| 方案 | 适用场景 | 说明 |
-|------|---------|------|
-| 依赖 I18n EveryWhere | 简单 Mod | 在 `lang/` 下放 JSON 文件，发布配置声明依赖 |
-| 自定义本地化系统 | 复杂 Mod（需要动态文本/多级嵌套） | 自行加载 JSON，实现查找逻辑 |
-| C# 嵌入式资源 | 不需要外部编辑翻译的 Mod | 将翻译文件作为 Embedded Resource |
+1. **后端哑化**：后端系统不应感知语言，只输出 DataContract 定义的原始数据。
+2. **前端映射**：在 React 端进行 UI 呈现时的翻译映射，便于调试和热重载。
+3. **适配器封装**：始终封装原生的 `translate` 函数，处理 `null`、`undefined` 和 `fallback` 逻辑。
+4. **利用成熟生态**：优先使用 `I18n EveryWhere` 方案。它支持自动合并、多 Mod 冲突处理，且允许玩家通过修改 JSON 文件来修正翻译，无需重新编译。
+
+**本地化方案选择矩阵**：
+
+| 维度 | 方案 A: I18n EveryWhere (推荐) | 方案 B: C# 手动加载 |
+|------|--------------------------------|-------------------|
+| 复杂度 | 极低，仅需 JSON 文件 | 高，需编写文件读取和注册逻辑 |
+| 维护性 | 玩家可自由修改 JSON | 需要重新编译 DLL |
+| 性能 | 游戏启动时统一加载，无运行时开销 | 视实现而定 |
+| 适用场景 | 绝大多数 Mod | 极致隐私或不希望外部修改翻译 |
 
 **推荐本地化文件规范**：
 

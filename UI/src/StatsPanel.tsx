@@ -35,12 +35,6 @@ const kindLabelKeyMap: Record<RouteVisualizationKind, string> = {
     Bicycle: "stats.item.bicycles"
 };
 
-const kindColorMap: Record<RouteVisualizationKind, string> = {
-    CargoFreight: "#FF9800", PrivateCar: "#2196F3", PublicTransport: "#00BCD4",
-    PublicService: "#F44336", Watercraft: "#3F51B5", Aircraft: "#E91E63",
-    Train: "#9C27B0", Human: "#4CAF50", Bicycle: "#FFF176"
-};
-
 export const StatsPanel = ({ anchor }: Props) => {
     const isActive = useValue(isActiveBinding);
     const hasStats = useValue(hasStatsBinding);
@@ -111,7 +105,7 @@ export const StatsPanel = ({ anchor }: Props) => {
                             {hasTraffic ? (
                                 topBuckets.map((bucket) => (
                                     <div key={bucket.kind} style={{ display: "flex", alignItems: "center", gap: "16px" }}>
-                                        <div style={{ width: "12px", height: "12px", borderRadius: "50%", backgroundColor: kindColorMap[bucket.kind] }} />
+                                        <div style={{ width: "12px", height: "12px", borderRadius: "50%", backgroundColor: bucket.color }} />
                                         <div style={{ fontSize: "17px", flexGrow: 1, fontWeight: 600 }}>{translate(kindLabelKeyMap[bucket.kind], bucket.kind)}</div>
                                         <div style={{ fontSize: "17px", fontWeight: 800, width: "55px", textAlign: "right" }}>{bucket.sourceCount}</div>
                                         <div style={{ fontSize: "14px", color: "rgba(255, 255, 255, 0.4)", width: "65px", textAlign: "right" }}>
@@ -151,8 +145,7 @@ function normalizePayload(payload: RouteStatisticsPanelPayload): NormalizedRoute
         return {
             kind,
             sourceCount: count,
-            truncated: b?.truncated ?? false,
-            lines: b?.lines ?? [],
+            color: b?.color ?? "#888888",
             percentage: 0
         };
     });
@@ -199,7 +192,7 @@ function buildPieGradient(buckets: NormalizedRouteStatisticsBucket[], total: num
         // 最后一项强制锁定到 360，消除浮点数精度导致的微小缝隙
         const end = (idx === activeBuckets.length - 1) ? 360 : start + delta;
         
-        stops.push(`${kindColorMap[bucket.kind]} ${start.toFixed(2)}deg ${end.toFixed(2)}deg`);
+        stops.push(`${bucket.color} ${start.toFixed(2)}deg ${end.toFixed(2)}deg`);
         offset = end;
     });
 

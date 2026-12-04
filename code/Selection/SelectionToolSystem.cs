@@ -17,7 +17,7 @@ namespace Transit_Scope.code
         private ToolSystem m_GameToolSystem;
         private TrafficRoutesSystem m_TrafficRoutesSystem;
         private State m_State = State.Default;
-        private bool m_OpenedVanillaTrafficRoutes;
+        private bool m_RestoreVanillaTrafficRoutes;
 
         // Hover 状态（纯追踪，不创建实体）
         private Entity m_LastRaycastEntity = Entity.Null;
@@ -29,7 +29,7 @@ namespace Transit_Scope.code
         public Entity SelectedEntity { get; private set; } = Entity.Null;
         public SelectionKind SelectedKind { get; private set; } = SelectionKind.None;
         public Entity SelectedSourceEntity { get; private set; } = Entity.Null;
-        public int SelectedIndex => m_GameToolSystem?.selectedIndex ?? -1;
+        public int SelectedIndex { get; private set; } = -1;
         public bool HasNewSelection { get; private set; }
         public bool IsSelecting => m_State == State.Selecting;
 
@@ -61,7 +61,7 @@ namespace Transit_Scope.code
         {
             base.OnStartRunning();
             m_State = State.Selecting;
-            EnsureVanillaTrafficRoutesVisible();
+            HideVanillaTrafficRoutes();
             ResetState();
             UpdateNativeSelectionMarker();
             Logger.Info("选择模式已开启。");
@@ -129,6 +129,7 @@ namespace Transit_Scope.code
             HasNewSelection = true;
             m_LastHoverDefinitionTarget = Entity.Null;
             UpdateNativeSelectionMarker();
+            SelectedIndex = m_GameToolSystem?.selectedIndex ?? -1;
 
             if (SelectedKind == SelectionKind.Road)
                 Logger.Info($"已锁定道路或轨道 #{SelectedEntity.Index}");
@@ -256,6 +257,7 @@ namespace Transit_Scope.code
             SelectedEntity = Entity.Null;
             SelectedKind = SelectionKind.None;
             SelectedSourceEntity = Entity.Null;
+            SelectedIndex = -1;
             HasNewSelection = false;
         }
 
@@ -312,19 +314,18 @@ namespace Transit_Scope.code
 
         // ════════════════════ 交通路线可见性 ════════════════════
 
-        private void EnsureVanillaTrafficRoutesVisible()
+        private void HideVanillaTrafficRoutes()
         {
             if (m_TrafficRoutesSystem == null) return;
-            bool wasVisible = m_TrafficRoutesSystem.routesVisible;
-            m_OpenedVanillaTrafficRoutes = !wasVisible;
-            if (!wasVisible) m_TrafficRoutesSystem.routesVisible = true;
+            m_RestoreVanillaTrafficRoutes = m_TrafficRoutesSystem.routesVisible;
+            m_TrafficRoutesSystem.routesVisible = false;
         }
 
         private void RestoreVanillaTrafficRoutesVisibility()
         {
-            if (m_TrafficRoutesSystem == null) { m_OpenedVanillaTrafficRoutes = false; return; }
-            if (m_OpenedVanillaTrafficRoutes) m_TrafficRoutesSystem.routesVisible = false;
-            m_OpenedVanillaTrafficRoutes = false;
+            if (m_TrafficRoutesSystem == null) { m_RestoreVanillaTrafficRoutes = false; return; }
+            if (m_RestoreVanillaTrafficRoutes) m_TrafficRoutesSystem.routesVisible = true;
+            m_RestoreVanillaTrafficRoutes = false;
         }
     }
 }
