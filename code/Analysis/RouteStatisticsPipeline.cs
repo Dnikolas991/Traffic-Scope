@@ -43,6 +43,8 @@ namespace Transit_Scope.code
         private readonly HashSet<Entity> m_SourceSet = new();
         // 控制器去重集：防止同一控制器被多次计入
         private readonly HashSet<Entity> m_ControllerDedupe = new();
+        // 控制器解析缓存：单次扫描内避免对同一实体重复解析 Controller
+        private readonly Dictionary<Entity, Entity> m_ControllerCache = new();
 
         // 构造函数：从系统获取 EntityManager 并创建路径源查询
         public RouteStatisticsPipeline(GameSystemBase system)
@@ -83,15 +85,28 @@ namespace Transit_Scope.code
         private readonly GameSystemBase m_System;
         private readonly List<(Entity Owner, ComponentType Type, uint Version)> m_TargetDependencies = new();
 
-        private uint Version(Entity owner, ComponentType type)
+        private bool TryGetVersion(Entity owner, ComponentType type, out uint version)
         {
-            if (!m_EntityManager.Exists(owner) || !m_EntityManager.HasComponent(owner, type)) return 0;
+            version = 0;
+            if (!m_EntityManager.Exists(owner) || !m_EntityManager.HasComponent(owner, type)) return false;
             var handle = m_System.GetDynamicComponentTypeHandle(type);
-            return m_EntityManager.GetChunk(owner).GetChangeVersion(ref handle);
+            version = m_EntityManager.GetChunk(owner).GetChangeVersion(ref handle);
+            return true;
         }
 
-        private void Watch(Entity owner, ComponentType type) =>
-            m_TargetDependencies.Add((owner, type, Version(owner, type)));
+        private uint Version(Entity owner, ComponentType type)
+        {
+            TryGetVersion(owner, type, out uint version);
+            return version;
+        }
+
+        // 记录依赖并返回该组件当前是否存在，供 AddSub* 调用方直接判断，避免再重复做 Exists + HasBuffer。
+        private bool Watch(Entity owner, ComponentType type)
+        {
+            bool present = TryGetVersion(owner, type, out uint version);
+            m_TargetDependencies.Add((owner, type, version));
+            return present;
+        }
 
         private bool TargetsChanged()
         {
@@ -124,6 +139,7 @@ namespace Transit_Scope.code
             result.TargetSet = m_Targets;
             var matches = new List<Entity>();
             m_ControllerDedupe.Clear();
+            m_ControllerCache.Clear();
             Entity[] candidates;
             using (var entities = m_PathSourceQuery.ToEntityArray(Allocator.Temp))
                 candidates = entities.ToArray();
@@ -253,13 +269,8 @@ namespace Transit_Scope.code
         // 收集所有匹配目标集的路径源实体（按控制器去重）
         private void MatchCandidate(Entity source, RouteStatisticsTargetSet targets, List<Entity> matches)
         {
-            if (!m_EntityManager.Exists(source) || m_EntityManager.HasComponent<Deleted>(source) ||
-                MatchSourceReason(source, targets) == MatchKind.None) return;
-            if (NeedsPublicTransportGate(source))
-            {
-                var vehicle = m_EntityManager.GetComponentData<CurrentVehicle>(source).m_Vehicle;
-                if (!m_EntityManager.Exists(vehicle) || !m_EntityManager.HasComponent<Game.Vehicles.PublicTransport>(vehicle)) return;
-            }
+            if (MatchSourceReason(source, targets) == MatchKind.None) return;
+            if (!PassesPublicTransportGate(source)) return;
             var controller = ResolveController(source);
             var key = controller == Entity.Null ? source : controller;
             if (m_ControllerDedupe.Add(key)) matches.Add(key);
@@ -503,21 +514,25 @@ namespace Transit_Scope.code
             return MatchKind.None;
         }
 
-        // 公共交通闸门判断：有 CurrentVehicle 但无 TransformFrame 的源（纯逻辑实体）需要公共交通验证
-        private bool NeedsPublicTransportGate(Entity source)
+        // 公共交通闸门判断：有 CurrentVehicle 但无 TransformFrame 的源（纯逻辑实体）需要公共交通验证；
+        // 返回 false 表示未通过闸门，无闸门条件时直接通过。CurrentVehicle 组件只读取一次。
+        private bool PassesPublicTransportGate(Entity source)
         {
-            return m_EntityManager.HasComponent<CurrentVehicle>(source) &&
-                   !m_EntityManager.HasBuffer<TransformFrame>(source);
+            if (!m_EntityManager.HasComponent<CurrentVehicle>(source) ||
+                m_EntityManager.HasBuffer<TransformFrame>(source))
+            {
+                return true;
+            }
+
+            Entity vehicle = m_EntityManager.GetComponentData<CurrentVehicle>(source).m_Vehicle;
+            return m_EntityManager.Exists(vehicle) &&
+                   m_EntityManager.HasComponent<Game.Vehicles.PublicTransport>(vehicle);
         }
 
         // 递归展开子对象及其子结构
         private void AddSubObjects(Entity entity, RouteStatisticsTargetSet targetSet)
         {
-            Watch(entity, ComponentType.ReadOnly<Game.Objects.SubObject>());
-            if (!m_EntityManager.Exists(entity) || !m_EntityManager.HasBuffer<Game.Objects.SubObject>(entity))
-            {
-                return;
-            }
+            if (!Watch(entity, ComponentType.ReadOnly<Game.Objects.SubObject>())) return;
 
             DynamicBuffer<Game.Objects.SubObject> subObjects = m_EntityManager.GetBuffer<Game.Objects.SubObject>(entity, true);
             for (int i = 0; i < subObjects.Length; i++)
@@ -534,11 +549,7 @@ namespace Transit_Scope.code
         // 展开子网络：将子网络的子车道加入目标集
         private void AddSubNets(Entity entity, RouteStatisticsTargetSet targetSet)
         {
-            Watch(entity, ComponentType.ReadOnly<Game.Net.SubNet>());
-            if (!m_EntityManager.Exists(entity) || !m_EntityManager.HasBuffer<Game.Net.SubNet>(entity))
-            {
-                return;
-            }
+            if (!Watch(entity, ComponentType.ReadOnly<Game.Net.SubNet>())) return;
 
             DynamicBuffer<Game.Net.SubNet> subNets = m_EntityManager.GetBuffer<Game.Net.SubNet>(entity, true);
             for (int i = 0; i < subNets.Length; i++)
@@ -550,11 +561,7 @@ namespace Transit_Scope.code
         // 展开子区域及其嵌套子结构
         private void AddSubAreas(Entity entity, RouteStatisticsTargetSet targetSet)
         {
-            Watch(entity, ComponentType.ReadOnly<Game.Areas.SubArea>());
-            if (!m_EntityManager.Exists(entity) || !m_EntityManager.HasBuffer<Game.Areas.SubArea>(entity))
-            {
-                return;
-            }
+            if (!Watch(entity, ComponentType.ReadOnly<Game.Areas.SubArea>())) return;
 
             DynamicBuffer<Game.Areas.SubArea> subAreas = m_EntityManager.GetBuffer<Game.Areas.SubArea>(entity, true);
             for (int i = 0; i < subAreas.Length; i++)
@@ -569,11 +576,7 @@ namespace Transit_Scope.code
         // 展开子车道：只加入具有有效 PathMethods 的子车道
         private void AddSubLanes(Entity entity, RouteStatisticsTargetSet targetSet)
         {
-            Watch(entity, ComponentType.ReadOnly<Game.Net.SubLane>());
-            if (!m_EntityManager.Exists(entity) || !m_EntityManager.HasBuffer<Game.Net.SubLane>(entity))
-            {
-                return;
-            }
+            if (!Watch(entity, ComponentType.ReadOnly<Game.Net.SubLane>())) return;
 
             DynamicBuffer<Game.Net.SubLane> subLanes = m_EntityManager.GetBuffer<Game.Net.SubLane>(entity, true);
             for (int i = 0; i < subLanes.Length; i++)
@@ -751,80 +754,90 @@ namespace Transit_Scope.code
             return track;
         }
 
-        // 解析实体的控制器：有 Controller 组件时返回其控制器实体
+        // 解析实体的控制器：有 Controller 组件时返回其控制器实体。
+        // 结果按实体缓存在单次扫描内，避免 MatchCandidate / 源记录构建 / 分类阶段对同一实体重复解析。
         private Entity ResolveController(Entity source)
         {
-            if (source == Entity.Null || !m_EntityManager.Exists(source) || !m_EntityManager.HasComponent<Controller>(source))
+            if (source == Entity.Null) return Entity.Null;
+            if (m_ControllerCache.TryGetValue(source, out Entity cached)) return cached;
+
+            Entity result = Entity.Null;
+            if (m_EntityManager.Exists(source) && m_EntityManager.HasComponent<Controller>(source))
             {
-                return Entity.Null;
+                Entity controller = m_EntityManager.GetComponentData<Controller>(source).m_Controller;
+                if (controller != Entity.Null && m_EntityManager.Exists(controller)) result = controller;
             }
 
-            Entity controller = m_EntityManager.GetComponentData<Controller>(source).m_Controller;
-            return controller != Entity.Null && m_EntityManager.Exists(controller) ? controller : Entity.Null;
+            m_ControllerCache[source] = result;
+            return result;
         }
 
         private RouteVisualizationKind ClassifyVisualizationKind(Entity sourceEntity)
         {
             if (m_EntityManager.HasComponent<HumanCurrentLane>(sourceEntity))
                 return RouteVisualizationKind.Human;
+
+            // 候选实体（源/控制器/当前载具/载具控制器）只计算一次，供后续所有分类判断复用，避免重复分配与重复解析控制器。
+            List<Entity> candidates = GetClassificationCandidates(sourceEntity);
+
             // 人类
-            if (HasAnyClassificationComponent<Human>(sourceEntity))
+            if (HasAnyClassificationComponent<Human>(candidates))
             {
                 return RouteVisualizationKind.Human;
             }
 
             // 船只
-            if (HasAnyClassificationComponent<Watercraft>(sourceEntity))
+            if (HasAnyClassificationComponent<Watercraft>(candidates))
             {
                 return RouteVisualizationKind.Watercraft;
             }
 
             // 飞机
-            if (HasAnyClassificationComponent<Aircraft>(sourceEntity))
+            if (HasAnyClassificationComponent<Aircraft>(candidates))
             {
                 return RouteVisualizationKind.Aircraft;
             }
 
             // 火车
-            if (HasAnyClassificationComponent<Train>(sourceEntity))
+            if (HasAnyClassificationComponent<Train>(candidates))
             {
                 return RouteVisualizationKind.Train;
             }
 
             // 自行车
-            if (HasAnyClassificationComponent<Bicycle>(sourceEntity))
+            if (HasAnyClassificationComponent<Bicycle>(candidates))
             {
                 return RouteVisualizationKind.Bicycle;
             }
 
             // 车类细分：公共服务 → 公共交通 → 货运 → 私家车（依次判断，匹配即停）
-            return ClassifyCarLikeEntity(sourceEntity);
+            return ClassifyCarLikeEntity(candidates);
         }
 
         // 车类细分：按"具体功能组件优先，普通 Car 兜底"的顺序判断
-        private RouteVisualizationKind ClassifyCarLikeEntity(Entity sourceEntity)
+        private RouteVisualizationKind ClassifyCarLikeEntity(List<Entity> candidates)
         {
             // 公共服务车辆：救护车、消防车、垃圾车、灵车、维护车、警车、邮政车、囚车、道路维护、工程车
-            if (HasAnyComponentOnClassificationEntities<Game.Vehicles.Ambulance, Game.Vehicles.FireEngine, Game.Vehicles.GarbageTruck, Game.Vehicles.Hearse, Game.Vehicles.MaintenanceVehicle, Game.Vehicles.ParkMaintenanceVehicle, Game.Vehicles.PoliceCar, Game.Vehicles.PostVan, Game.Vehicles.PrisonerTransport, Game.Vehicles.RoadMaintenanceVehicle, Game.Vehicles.WorkVehicle>(sourceEntity))
+            if (HasAnyComponentOnClassificationEntities<Game.Vehicles.Ambulance, Game.Vehicles.FireEngine, Game.Vehicles.GarbageTruck, Game.Vehicles.Hearse, Game.Vehicles.MaintenanceVehicle, Game.Vehicles.ParkMaintenanceVehicle, Game.Vehicles.PoliceCar, Game.Vehicles.PostVan, Game.Vehicles.PrisonerTransport, Game.Vehicles.RoadMaintenanceVehicle, Game.Vehicles.WorkVehicle>(candidates))
             {
                 return RouteVisualizationKind.PublicService;
             }
 
             // 公共交通：公交车、客运、出租车
-            if (HasAnyComponentOnClassificationEntities<Game.Vehicles.PublicTransport, PassengerTransport, Game.Vehicles.Taxi>(sourceEntity))
+            if (HasAnyComponentOnClassificationEntities<Game.Vehicles.PublicTransport, PassengerTransport, Game.Vehicles.Taxi>(candidates))
             {
                 return RouteVisualizationKind.PublicTransport;
             }
 
             // 货运车辆：货运、配送卡车、货物配送车
-            if (HasAnyComponentOnClassificationEntities<Game.Vehicles.CargoTransport, Game.Vehicles.DeliveryTruck, GoodsDeliveryVehicle>(sourceEntity))
+            if (HasAnyComponentOnClassificationEntities<Game.Vehicles.CargoTransport, Game.Vehicles.DeliveryTruck, GoodsDeliveryVehicle>(candidates))
             {
                 return RouteVisualizationKind.CargoFreight;
             }
 
             // 私家车：有 PersonalCar 组件或普通 Car 组件
-            if (HasAnyClassificationComponent<Game.Vehicles.PersonalCar>(sourceEntity) ||
-                HasAnyClassificationComponent<Car>(sourceEntity))
+            if (HasAnyClassificationComponent<Game.Vehicles.PersonalCar>(candidates) ||
+                HasAnyClassificationComponent<Car>(candidates))
             {
                 return RouteVisualizationKind.PrivateCar;
             }
@@ -834,10 +847,9 @@ namespace Transit_Scope.code
         }
 
         // 检查候选实体列表中是否存在指定组件（泛型单组件版本）
-        private bool HasAnyClassificationComponent<T>(Entity sourceEntity)
+        private bool HasAnyClassificationComponent<T>(List<Entity> candidates)
             where T : unmanaged, IComponentData
         {
-            List<Entity> candidates = GetClassificationCandidates(sourceEntity);
             for (int i = 0; i < candidates.Count; i++)
             {
                 if (m_EntityManager.HasComponent<T>(candidates[i]))
@@ -850,12 +862,11 @@ namespace Transit_Scope.code
         }
 
         // 检查候选实体列表中是否存在指定组件（泛型三组件版本）
-        private bool HasAnyComponentOnClassificationEntities<T1, T2, T3>(Entity sourceEntity)
+        private bool HasAnyComponentOnClassificationEntities<T1, T2, T3>(List<Entity> candidates)
             where T1 : unmanaged, IComponentData
             where T2 : unmanaged, IComponentData
             where T3 : unmanaged, IComponentData
         {
-            List<Entity> candidates = GetClassificationCandidates(sourceEntity);
             for (int i = 0; i < candidates.Count; i++)
             {
                 Entity candidate = candidates[i];
@@ -871,7 +882,7 @@ namespace Transit_Scope.code
         }
 
         // 检查候选实体列表中是否存在指定组件（泛型十一组件版本，用于公共服务车辆分类）
-        private bool HasAnyComponentOnClassificationEntities<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11>(Entity sourceEntity)
+        private bool HasAnyComponentOnClassificationEntities<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11>(List<Entity> candidates)
             where T1 : unmanaged, IComponentData
             where T2 : unmanaged, IComponentData
             where T3 : unmanaged, IComponentData
@@ -884,7 +895,6 @@ namespace Transit_Scope.code
             where T10 : unmanaged, IComponentData
             where T11 : unmanaged, IComponentData
         {
-            List<Entity> candidates = GetClassificationCandidates(sourceEntity);
             for (int i = 0; i < candidates.Count; i++)
             {
                 Entity candidate = candidates[i];
